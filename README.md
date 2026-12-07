@@ -66,22 +66,21 @@ equations, ROS interfaces, and realtime boundary.
 
 ## Dependencies and build
 
-Install ROS2 Jazzy and colcon, including the ROS packages `interactive_markers`,
-`rviz2`, and `eigen3_cmake_module`. Install or update the system-wide GRAAL libraries
-with the [GRAAL dependency installer](https://github.com/GRAAL-Lab/graal_utils/blob/main/scripts/install_update_graal_libs.sh)
-from a checkout of `graal_utils`:
+On Ubuntu 24.04, run the dependency installer from this repository root as your
+regular user. It uses `sudo` to install system packages and libraries.
 
 ```bash
-bash /path/to/graal_utils/scripts/install_update_graal_libs.sh
+./scripts/install_dependencies.sh
 ```
 
-The script builds and installs `rml`, `fsm`, `ctrl_toolbox`, `tpik`, and `ikcl`
-in dependency order, along with other GRAAL libraries and system dependencies,
-including Eigen3 and `libconfig++-dev`. Their CMake packages must be discoverable
-through the normal installation prefixes or `CMAKE_PREFIX_PATH`.
+The script installs ROS 2 Jazzy, colcon, and the dependencies declared in the ROS
+package manifests. It runs the [GRAAL HTTPS installer](https://github.com/GRAAL-Lab/graal_utils/blob/main/scripts/install_update_graal_libs_https.sh),
+which installs or updates `rml`, `fsm`, `ctrl_toolbox`, `tpik`, `ikcl`, and the other
+GRAAL libraries using checkouts under `~/graal_ws`. It also builds and installs
+libfranka 0.9.2 under `/usr/local`.
 
-For hardware, install libfranka separately, choosing a release compatible with
-the Panda firmware. This driver's build was verified with
+For hardware, use a libfranka release compatible with the Panda firmware. This
+driver's build was verified with
 [libfranka 0.9.2](https://github.com/frankarobotics/libfranka/releases/tag/0.9.2).
 Use the [0.9.2 API headers](https://github.com/frankarobotics/libfranka/tree/0.9.2/include/franka)
 and [0.9.2 examples](https://github.com/frankarobotics/libfranka/tree/0.9.2/examples)
@@ -104,12 +103,15 @@ colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=RelWithDebInfo
 source install/setup.bash
 ```
 
-For a custom libfranka installation, append
+If you manage libfranka separately, run the installer with `--sim-only`. For a
+custom libfranka installation, append
 `-DFranka_DIR=/path/to/lib/cmake/Franka` to the CMake arguments.
 
 To build for simulation without libfranka:
 
 ```bash
+./scripts/install_dependencies.sh --sim-only
+source /opt/ros/jazzy/setup.bash
 colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFER_BUILD_HARDWARE=OFF
 source install/setup.bash
 ```
