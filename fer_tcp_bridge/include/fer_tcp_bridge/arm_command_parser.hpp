@@ -32,6 +32,17 @@ public:
      * @return True when queued; false on invalid input, unavailable service or a full queue.
      */
     bool ParseAndSendCommand(const ArmProtocol::ArmCommandMessage& message);
+    /** @brief Queue at most one streaming request in flight; successful references are not logged. */
+    bool SendReference(const fer_msgs::srv::ControlCommand::Request& request);
+    /** @brief True while a reference awaits its controller service response. */
+    bool HasPendingReference() const;
+    /** @brief True while any service requests await replies, used to fence mode handoffs. */
+    bool HasPendingCommands() const
+    {
+        return !pendingCommands_.empty();
+    }
+    /** @brief Consume a reference rejection/timeout, which requires revoking UDP ownership. */
+    bool TakeReferenceFailure();
     /** @brief Collect completed service replies and discard requests older than five node-clock seconds. */
     void CheckResponses();
 
@@ -41,11 +52,16 @@ private:
     struct PendingCommand {
         CommandClient::FutureAndRequestId future;
         double sendTime;
+        bool reference;
     };
+
+    /** @brief Send on the same ROS client so stop requests follow previously issued references. */
+    bool SendCommand(CommandClient::Request::SharedPtr request, bool reference);
 
     rclcpp::Node* node_;
     CommandClient::SharedPtr controlCommandClient_;
     std::vector<PendingCommand> pendingCommands_;
+    bool referenceFailed_ = false;
 };
 
 }

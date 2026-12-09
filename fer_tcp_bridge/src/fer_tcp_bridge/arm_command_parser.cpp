@@ -158,13 +158,37 @@ bool ArmCommandParser::ParseAndSendCommand(const ArmProtocol::ArmCommandMessage&
             message.header.msgId);
         return false;
     }
+    return SendCommand(request, false);
+}
+
+bool ArmCommandParser::SendCommand(CommandClient::Request::SharedPtr request, bool reference)
+{
     if (!controlCommandClient_->service_is_ready() || pendingCommands_.size() >= MAX_PENDING_COMMANDS) {
-        RCLCPP_WARN(node_->get_logger(), "[Cmd Parser] Controller unavailable or command queue full");
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+            "[Cmd Parser] Controller unavailable or command queue full");
         return false;
     }
     pendingCommands_.push_back(
-        { controlCommandClient_->async_send_request(request), node_->now().seconds() });
+        { controlCommandClient_->async_send_request(request), node_->now().seconds(), reference });
     return true;
+}
+
+bool ArmCommandParser::SendReference(const fer_msgs::srv::ControlCommand::Request& request)
+{
+    return !HasPendingReference() && SendCommand(std::make_shared<CommandClient::Request>(request), true);
+}
+
+bool ArmCommandParser::HasPendingReference() const
+{
+    return std::any_of(pendingCommands_.begin(), pendingCommands_.end(),
+        [](const PendingCommand& command) { return command.reference; });
+}
+
+bool ArmCommandParser::TakeReferenceFailure()
+{
+    bool failed = referenceFailed_;
+    referenceFailed_ = false;
+    return failed;
 }
 
 void ArmCommandParser::CheckResponses()
@@ -172,16 +196,19 @@ void ArmCommandParser::CheckResponses()
     for (auto command = pendingCommands_.begin(); command != pendingCommands_.end();) {
         if (command->future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             auto response = command->future.get();
-            if (response->success) {
+            referenceFailed_ |= command->reference && !response->success;
+            if (response->success && !command->reference) {
                 RCLCPP_INFO(node_->get_logger(), "[Cmd Parser] %s", response->res.c_str());
-            } else if (response->res.find(" is not allowed in state ") != std::string::npos) {
+            } else if (!response->success
+                && response->res.find(" is not allowed in state ") != std::string::npos) {
                 const std::string message = std::string(tc::yellow) + response->res + tc::none;
                 RCLCPP_WARN(node_->get_logger(), "[Cmd Parser] %s", message.c_str());
-            } else {
+            } else if (!response->success) {
                 RCLCPP_WARN(node_->get_logger(), "[Cmd Parser] %s", response->res.c_str());
             }
             command = pendingCommands_.erase(command);
         } else if (node_->now().seconds() - command->sendTime > COMMAND_RESPONSE_TIMEOUT) {
+            referenceFailed_ |= command->reference;
             controlCommandClient_->remove_pending_request(command->future);
             RCLCPP_WARN(node_->get_logger(), "[Cmd Parser] Controller service timed out");
             command = pendingCommands_.erase(command);

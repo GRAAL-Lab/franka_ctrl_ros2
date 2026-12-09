@@ -39,7 +39,7 @@ The simulator uses the same dynamic-controller library.
 | `fer_ctrl` | Kinematic controller, command/state classes, configuration loaders and dynamic controller |
 | `fer_driver` | libfranka arm torque driver and independent gripper node |
 | `fer_sim` | Joint-dynamics simulator, RViz geometry, joint TFs and interactive tool control |
-| `fer_tcp_bridge` | C++ binary ArmProtocol bridge, separate parser, feedback loops and dummy client |
+| `fer_tcp_bridge` | Binary TCP commands/feedback and TCP-owned UDP reference streaming |
 | `fer_bringup` | Complete hardware/simulation launch and RViz configuration |
 
 Headers and implementations are separated into `include/<package>/` and
@@ -277,6 +277,90 @@ logged; completion is observed through the report stream. Angles use radians,
 positions use metres, gripper opening uses percent, and grasp force uses newtons.
 The original `MOTORS_CURRENT` report ID now carries Franka joint torque in Nm.
 
+### UDP references controlled over TCP
+
+The same bridge binds a UDP socket, initially off. Enable the arm and wait for
+`idle`, then send the header-only TCP command `UDP_REFERENCE_ENABLE` (ID **19**).
+The TCP report `UDP_REFERENCE_STATUS` (ID **6**) acknowledges the session:
+its payload is little-endian `<QII`: a nonzero `uint64` session token, a `uint32`
+state (`0=off`, `1=armed`, `2=streaming`, `3=stopping`), and the `uint32` UDP port.
+Off/stopping reports contain token zero. Enable requires fresh, enabled, idle control
+and no outstanding bridge service requests. Repeating enable during a session
+reports its existing token without extending its watchdog.
+
+Another process can now send references to that UDP port. Each datagram is one
+24-byte little-endian header (`<IHHQQ`), followed by IEEE float64 values:
+
+| Field | Type | Value |
+| --- | --- | --- |
+| magic | uint32 | `0x55524546` (bytes `FERU`) |
+| version | uint16 | `1` |
+| reference type | uint16 | `1` joint position, `2` joint velocity, `3` Cartesian pose |
+| session | uint64 | Token acknowledged over TCP |
+| sequence | uint64 | Strictly increasing within the session; first may be zero |
+| values | float64[] | Seven joint positions (rad), seven joint velocities (rad/s), or six absolute BASE `x,y,z,roll,pitch,yaw` values (m/rad) |
+
+Joint datagrams are exactly **80 bytes**; Cartesian datagrams are **72 bytes**.
+The first valid sender's address and source port are pinned for the session.
+Malformed, nonfinite, duplicate, reordered, wrong-session and other-sender
+packets are discarded and do not refresh the watchdog. A restarted producer
+must obtain a new session through TCP.
+
+The bridge polls UDP at `udp_reference_rate` (default **250 Hz**), coalesces each
+bounded receive batch to its newest reference, and keeps at most one reference
+service request in flight plus one unsent reference. References pass through
+`ControlCommand`, preserving controller state checks, limits, TPIK tasks and
+dynamic reference shaping. These are streamed controller setpoints, with ROS
+service latency; this interface does not expose raw torque control or a hard
+real-time servo transport. Other direct ROS clients can still issue commands;
+ownership arbitration applies to commands entering this bridge.
+
+TCP feedback and gripper commands continue during UDP streaming. TCP arm motion
+is rejected while UDP owns the arm. Header-only `UDP_REFERENCE_DISABLE`
+(ID **20**) revokes the session and queues `stop`; wait for UDP state `off`
+and controller state `idle` before
+resuming TCP motion. TCP stop, disable, recover, park, unpark or enable commands
+also revoke UDP ownership. TCP disconnection, controller reference rejection,
+inactive/faulted control, stale feedback, or no valid UDP packet for
+`udp_timeout` (default **0.3 wall seconds**, including before the first packet)
+revoke the session and request stop. Unsent references are discarded; stop uses
+the same ROS client as references to preserve request order. A new session is
+fenced until outstanding requests finish. The watchdog and TCP socket polling
+continue when simulated ROS time pauses. The controller's own velocity and
+driver watchdogs remain in effect.
+
+Configure the endpoints and timing at launch:
+
+```bash
+ros2 launch fer_bringup fer.launch.py with_tcp:=true \
+  tcp_port:=9999 udp_port:=10000 udp_reference_rate:=250.0 udp_timeout:=0.3
+```
+
+`udp_host` defaults to `tcp_host` (`127.0.0.1`); bind another address to receive
+from a remote producer. Node parameters are `host`, `port`, `udp_host`,
+`udp_port`, `udp_reference_rate`, and `udp_timeout`. The timeout must be at least
+two polling periods. The protocol is intended for trusted networks; session
+tokens distinguish sessions and do not provide encrypted transport.
+
+The standard-library [Python example](fer_tcp_bridge/examples/udp_references.py)
+demonstrates separate TCP-owner and UDP-producer processes. With the simulator
+launched as above, run from this repository root:
+
+```bash
+ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand "{command_type: enable}"
+# Once idle, start a producer waiting for the TCP owner's session file:
+python3 fer_tcp_bridge/examples/udp_references.py send \
+  --session-file /tmp/fer_udp_session.json --type joint-velocity \
+  --values 0.05 0 0 0 0 0 0 --duration 5 &
+python3 fer_tcp_bridge/examples/udp_references.py control \
+  --session-file /tmp/fer_udp_session.json
+```
+
+The owner holds TCP open and writes the acknowledged token/port to the JSON
+file; the producer reads it and transmits independently. When the producer
+finishes, the watchdog stops motion and the owner removes the session file.
+The installed example is in `share/fer_tcp_bridge/examples/`.
+
 ## RViz tool control
 
 Launch with `rviz:=true` to display the arm, seven joint markers, the base and
@@ -314,11 +398,14 @@ colcon build --symlink-install \
 colcon test --return-code-on-test-failure
 colcon test-result --verbose
 ROS_DOMAIN_ID=171 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST python3 tests/test_simulation.py
+ROS_DOMAIN_ID=172 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST python3 tests/test_udp_bridge.py
 ```
 
 Tests exercise task gains, enable flags, conflicting priorities, plane avoidance,
 kinematics, state transitions, dynamic control laws, torque/rate limits, reference
-shaping, ROS2 launch, TCP commands, and loss of either controller.
+shaping, ROS2 launch, TCP/UDP commands, UDP ownership/watchdogs/replay rejection,
+and loss of either controller. The UDP socket tests use a fake controller and
+exercise network polling with a paused ROS clock.
 
 The simulator uses configurable diagonal joint inertia and viscous damping,
 with gravity compensation assumed. It is a control-pipeline test model, without

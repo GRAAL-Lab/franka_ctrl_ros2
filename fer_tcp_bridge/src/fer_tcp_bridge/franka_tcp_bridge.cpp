@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <random>
 #include <rclcpp/create_timer.hpp>
 
 using boost::asio::ip::tcp;
+using boost::asio::ip::udp;
 using std::placeholders::_1;
 
 namespace fer {
@@ -18,6 +20,8 @@ constexpr int MAX_COMMANDS_PER_CYCLE = 8;
 constexpr std::size_t RECEIVE_CHUNK_SIZE = 512;
 constexpr std::size_t MAX_RECEIVE_BUFFER_SIZE = 4096;
 constexpr std::size_t MAX_SEND_BUFFER_SIZE = 65536;
+constexpr int MAX_DATAGRAMS_PER_CYCLE = 64;
+constexpr auto FEEDBACK_TIMEOUT = std::chrono::milliseconds(500);
 
 }
 
@@ -25,6 +29,7 @@ FrankaTCPBridge::FrankaTCPBridge()
     : Node("tcp_bridge_node")
     , acceptor_(ioContext_)
     , socket_(ioContext_)
+    , udpSocket_(ioContext_)
     , armCommandParser_(this)
 {
     InitializeROSInterfaces();
@@ -46,17 +51,37 @@ void FrankaTCPBridge::InitializeROSInterfaces()
     acceptor_.listen();
     acceptor_.non_blocking(true);
 
+    std::string udpHost = declare_parameter("udp_host", host);
+    int udpPort = declare_parameter("udp_port", 10000);
+    double udpRate = declare_parameter("udp_reference_rate", 250.0);
+    double udpTimeout = declare_parameter("udp_timeout", 0.3);
+    if (udpPort < 1 || udpPort > 65535 || !std::isfinite(udpRate) || udpRate < 1.0 || udpRate > 1000.0
+        || !std::isfinite(udpTimeout) || udpTimeout < 2.0 / udpRate) {
+        throw std::invalid_argument(
+            "Use UDP port 1..65535, udp_reference_rate 1..1000 Hz, and udp_timeout >= 2/rate seconds");
+    }
+    udpTimeout_ = std::chrono::duration<double>(udpTimeout);
+    udp::endpoint udpEndpoint(boost::asio::ip::make_address(udpHost), static_cast<uint16_t>(udpPort));
+    udpSocket_.open(udpEndpoint.protocol());
+    udpSocket_.bind(udpEndpoint);
+    udpSocket_.non_blocking(true);
+
     stateDataSub_ = create_subscription<fer_msgs::msg::StateData>(topicnames::state_data,
         rclcpp::SensorDataQoS().keep_last(1), std::bind(&FrankaTCPBridge::HandleStateData, this, _1));
     controlDataSub_ = create_subscription<fer_msgs::msg::ControlData>(topicnames::ctrl_data,
         rclcpp::QoS(1).reliable(), std::bind(&FrankaTCPBridge::HandleControlData, this, _1));
     gripperStateSub_ = create_subscription<fer_msgs::msg::GripperState>(topicnames::gripper_state,
         rclcpp::QoS(1).reliable(), std::bind(&FrankaTCPBridge::HandleGripperState, this, _1));
-    commandsTimer_ = rclcpp::create_timer(this, get_clock(), rclcpp::Duration::from_seconds(0.01),
+    commandsTimer_ = create_wall_timer(std::chrono::milliseconds(10),
         std::bind(&FrankaTCPBridge::CommandLoop, this));
+    udpTimer_ = create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::duration<double>(1.0 / udpRate)),
+        std::bind(&FrankaTCPBridge::UdpLoop, this));
     feedbackTimer_ = rclcpp::create_timer(this, get_clock(), rclcpp::Duration::from_seconds(0.01),
         std::bind(&FrankaTCPBridge::FeedbackLoop, this));
     RCLCPP_INFO(get_logger(), "[TCP Bridge] Binary ArmProtocol listening on %s:%d", host.c_str(), port);
+    RCLCPP_INFO(get_logger(), "[TCP Bridge] UDP references bound to %s:%d (off until TCP enables)",
+        udpHost.c_str(), udpPort);
 }
 
 void FrankaTCPBridge::CommandLoop()
@@ -76,12 +101,169 @@ void FrankaTCPBridge::CommandLoop()
         socket_.non_blocking(true);
         connected_ = true;
         newFeedback_ = newControl_ = newGripper_ = true;
+        QueueUdpStatus();
         RCLCPP_INFO(get_logger(), "[TCP Bridge] Client connected");
     }
     for (int count = 0; count < MAX_COMMANDS_PER_CYCLE && connected_ && ReadCommandFrame(); ++count) {
-        armCommandParser_.ParseAndSendCommand(commandMessage_);
+        HandleCommand();
     }
     SendQueuedReports();
+}
+
+void FrankaTCPBridge::HandleCommand()
+{
+    using namespace ArmProtocol;
+    if (commandMessage_.header.msgId == UDP_REFERENCE_ENABLE
+        || commandMessage_.header.msgId == UDP_REFERENCE_DISABLE) {
+        if (commandMessage_.header.length != 0) {
+            RCLCPP_WARN(get_logger(), "[TCP Bridge] UDP mode commands require an empty payload");
+            return;
+        }
+        if (commandMessage_.header.msgId == UDP_REFERENCE_DISABLE) {
+            DisableUdp("TCP disabled streaming");
+            QueueUdpStatus();
+            return;
+        }
+        // Repeated enable is a status query; it must not rotate an active session or its watchdog.
+        if (udpSession_.State() != UDP_OFF) {
+            QueueUdpStatus();
+            return;
+        }
+        const auto now = UdpReferenceSession::Clock::now();
+        if (stopBarrier_ || armCommandParser_.HasPendingCommands() || controlData_.ctrl_state != "idle"
+            || !stateData_.connected || !stateData_.control_active || stateData_.has_error
+            || now - lastControl_ > FEEDBACK_TIMEOUT || now - lastState_ > FEEDBACK_TIMEOUT) {
+            RCLCPP_WARN(get_logger(),
+                "[TCP Bridge] UDP enable requires fresh, enabled idle control and no pending commands");
+            QueueUdpStatus();
+            return;
+        }
+        std::random_device random;
+        uint64_t session = 0;
+        while (session == 0) {
+            session = (static_cast<uint64_t>(random()) << 32) | random();
+        }
+        udpSession_.Enable(session, now);
+        udpSenderPinned_ = false;
+        latestReference_.reset();
+        QueueUdpStatus();
+        return;
+    }
+
+    fer_msgs::srv::ControlCommand::Request request;
+    if (!ArmCommandParser::ParseCommand(commandMessage_, request)) {
+        RCLCPP_WARN(get_logger(), "[TCP Bridge] Unsupported command or invalid payload: %u",
+            commandMessage_.header.msgId);
+        return;
+    }
+    bool motion = request.command_type.compare(0, 5, "move_") == 0;
+    bool interrupt = request.command_type == "stop" || request.command_type == "disable"
+        || request.command_type == "recover";
+    bool lifecycle = interrupt || request.command_type == "park" || request.command_type == "unpark"
+        || request.command_type == "enable";
+    if ((motion && udpSession_.State() != UDP_OFF) || ((motion || (lifecycle && !interrupt)) && stopBarrier_)) {
+        RCLCPP_WARN(get_logger(), "[TCP Bridge] Disable UDP and wait for its stop before sending TCP arm motion");
+        QueueUdpStatus();
+        return;
+    }
+    if (lifecycle) {
+        DisableUdp("TCP arm command took control");
+        SendPendingStop();
+    }
+    armCommandParser_.ParseAndSendCommand(commandMessage_);
+}
+
+void FrankaTCPBridge::UdpLoop()
+{
+    armCommandParser_.CheckResponses();
+    if (armCommandParser_.TakeReferenceFailure()) {
+        DisableUdp("Controller rejected or timed out a UDP reference");
+    }
+    auto now = UdpReferenceSession::Clock::now();
+    if (udpSession_.Expired(now, udpTimeout_)) {
+        DisableUdp("UDP reference watchdog expired");
+    }
+    if (udpSession_.State() != ArmProtocol::UDP_OFF
+        && (now - lastControl_ > FEEDBACK_TIMEOUT || now - lastState_ > FEEDBACK_TIMEOUT)) {
+        DisableUdp("Robot/controller feedback expired");
+    }
+    SendPendingStop();
+
+    // One extra byte detects oversized datagrams even on systems that silently truncate receives.
+    std::array<uint8_t, UdpReferenceProtocol::MAX_DATAGRAM_SIZE + 1> bytes;
+    bool statusChanged = false;
+    for (int count = 0; count < MAX_DATAGRAMS_PER_CYCLE; ++count) {
+        udp::endpoint sender;
+        boost::system::error_code error;
+        auto size = udpSocket_.receive_from(boost::asio::buffer(bytes), sender, 0, error);
+        if (error == boost::asio::error::would_block || error == boost::asio::error::try_again) {
+            break;
+        }
+        if (error && error != boost::asio::error::message_size) {
+            DisableUdp("UDP socket receive failed");
+            break;
+        }
+        if (error || size > UdpReferenceProtocol::MAX_DATAGRAM_SIZE
+            || (udpSenderPinned_ && sender != udpSender_)) {
+            continue;
+        }
+        auto previous = udpSession_.State();
+        auto reference = udpSession_.Accept(bytes.data(), size, now);
+        if (reference) {
+            udpSender_ = sender;
+            udpSenderPinned_ = true;
+            latestReference_ = std::move(reference);
+            statusChanged |= previous != udpSession_.State();
+        }
+    }
+    if (statusChanged) {
+        QueueUdpStatus();
+    }
+    if (latestReference_ && !armCommandParser_.HasPendingReference() && !stopBarrier_) {
+        if (!armCommandParser_.SendReference(*latestReference_)) {
+            DisableUdp("Controller service unavailable or command queue full");
+        }
+        latestReference_.reset();
+    }
+}
+
+void FrankaTCPBridge::DisableUdp(const char* reason)
+{
+    if (udpSession_.State() == ArmProtocol::UDP_OFF) {
+        return;
+    }
+    udpSession_.Disable();
+    latestReference_.reset();
+    udpSenderPinned_ = false;
+    stopRequested_ = stopBarrier_ = true;
+    RCLCPP_INFO(get_logger(), "[TCP Bridge] %s; UDP revoked, stopping controller", reason);
+    QueueUdpStatus();
+}
+
+void FrankaTCPBridge::SendPendingStop()
+{
+    if (stopRequested_) {
+        ArmProtocol::ArmCommandMessage stop {};
+        stop.header = { 0, ArmProtocol::EMERGENCY_STOP, 0 };
+        if (armCommandParser_.ParseAndSendCommand(stop)) {
+            stopRequested_ = false;
+        }
+    }
+    if (stopBarrier_ && !stopRequested_ && !armCommandParser_.HasPendingCommands()) {
+        stopBarrier_ = false;
+        QueueUdpStatus();
+    }
+}
+
+void FrankaTCPBridge::QueueUdpStatus()
+{
+    ArmProtocol::ArmReportMessage report {};
+    report.header = { 0, ArmProtocol::UDP_REFERENCE_STATUS,
+        sizeof(ArmProtocol::UdpReferenceStatus) - ArmProtocol::HEADER_SIZE };
+    report.udpReferenceStatus.session = udpSession_.Session();
+    report.udpReferenceStatus.state = stopBarrier_ ? ArmProtocol::UDP_STOPPING : udpSession_.State();
+    report.udpReferenceStatus.port = udpSocket_.local_endpoint().port();
+    QueueReport(report);
 }
 
 bool FrankaTCPBridge::ReadCommandFrame()
@@ -232,9 +414,11 @@ void FrankaTCPBridge::SendQueuedReports()
 
 void FrankaTCPBridge::Disconnect()
 {
+    // Mark disconnected before revoking, so a full report buffer cannot recurse through QueueReport.
+    connected_ = false;
+    DisableUdp("TCP owner disconnected");
     boost::system::error_code ignored;
     socket_.close(ignored);
-    connected_ = false;
     receiveBuffer_.clear();
     sendBuffer_.clear();
     sendOffset_ = 0;
@@ -244,12 +428,21 @@ void FrankaTCPBridge::Disconnect()
 void FrankaTCPBridge::HandleStateData(const fer_msgs::msg::StateData& message)
 {
     stateData_ = message;
+    lastState_ = UdpReferenceSession::Clock::now();
+    if (!message.connected || !message.control_active || message.has_error) {
+        DisableUdp("Robot control became inactive or faulted");
+    }
     newFeedback_ = true;
 }
 
 void FrankaTCPBridge::HandleControlData(const fer_msgs::msg::ControlData& message)
 {
     controlData_ = message;
+    lastControl_ = UdpReferenceSession::Clock::now();
+    if (message.ctrl_state != "idle" && message.ctrl_state != "move_joints_pos"
+        && message.ctrl_state != "move_joints_vel" && message.ctrl_state != "move_cartesian") {
+        DisableUdp("Controller left a streaming-compatible state");
+    }
     newControl_ = true;
 }
 

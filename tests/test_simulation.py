@@ -275,6 +275,107 @@ class SimulationTest(unittest.TestCase):
         self.until(lambda: self.control.ctrl_state == 'disabled' and not self.state.control_active)
         self.assertTrue(all(math.isfinite(q) for q in self.state.joint_state.position))
 
+    def test_udp_references_move_simulator_and_watchdog_stops_motion(self):
+        self.start_control_stack()
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            tcp_port = probe.getsockname()[1]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(('127.0.0.1', 0))
+            udp_port = probe.getsockname()[1]
+        self.start(['ros2', 'run', 'fer_tcp_bridge', 'tcp_bridge_node', '--ros-args',
+                    '-r', f'__ns:={self.namespace}', '-p', 'isSim:=true',
+                    '-p', f'port:={tcp_port}', '-p', f'udp_port:={udp_port}'])
+        connection = None
+
+        def connect():
+            nonlocal connection
+            try:
+                connection = socket.create_connection(('127.0.0.1', tcp_port), timeout=0.05)
+                return True
+            except OSError:
+                return False
+
+        self.until(connect)
+        with connection, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as producer:
+            connection.setblocking(False)
+            buffer = bytearray()
+            statuses = []
+            ready_feedback = set()
+
+            def has_status(state):
+                try:
+                    buffer.extend(connection.recv(65536))
+                except BlockingIOError:
+                    pass
+                while len(buffer) >= 12:
+                    _, kind, size = struct.unpack_from('<III', buffer)
+                    if len(buffer) < 12 + size:
+                        break
+                    payload = buffer[12:12 + size]
+                    del buffer[:12 + size]
+                    if kind == 6:
+                        statuses.append(struct.unpack('<QII', payload))
+                    elif kind == 1 or (kind == 0 and struct.unpack('<i', payload)[0] == 3):
+                        ready_feedback.add(kind)
+                return any(item[1] == state for item in statuses)
+
+            self.until(lambda: has_status(0) and ready_feedback == {0, 1})
+
+            def arm_and_stream(kind, values):
+                statuses.clear()
+                connection.sendall(struct.pack('<III', 0, 19, 0))
+                self.until(lambda: has_status(1))
+                token = next(item[0] for item in statuses if item[1] == 1)
+                sequence = 0
+
+                def send_reference():
+                    nonlocal sequence
+                    producer.sendto(struct.pack('<IHHQQ', 0x55524546, 1, kind, token, sequence)
+                                    + struct.pack('<' + 'd' * len(values), *values), ('127.0.0.1', udp_port))
+                    sequence += 1
+
+                send_reference()
+                return self.node.create_timer(0.01, send_reference)
+
+            initial = self.state.joint_state.position[0]
+            timer = arm_and_stream(2, [0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            try:
+                self.until(lambda: self.control.ctrl_state == 'move_joints_vel'
+                           and self.state.joint_state.position[0] > initial + 0.01)
+            finally:
+                self.node.destroy_timer(timer)
+            statuses.clear()
+            self.until(lambda: has_status(0) and self.control.ctrl_state == 'idle')
+            self.until(lambda: max(abs(value) for value in self.state.joint_state.velocity) < 0.005)
+
+            initial = self.state.joint_state.position[0]
+            target = list(self.state.joint_state.position)
+            target[0] += 0.04
+            timer = arm_and_stream(1, target)
+            try:
+                self.until(lambda: self.state.joint_state.position[0] > initial + 0.02)
+                statuses.clear()
+                connection.sendall(struct.pack('<III', 0, 0, 0))  # TCP stop revokes active UDP motion.
+                self.until(lambda: has_status(0) and self.control.ctrl_state == 'idle')
+            finally:
+                self.node.destroy_timer(timer)
+            self.until(lambda: max(abs(value) for value in self.state.joint_state.velocity) < 0.005)
+
+            pose = self.state.tool_pose
+            x, y, z, w = (pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w)
+            roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+            pitch = math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x))))
+            yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+            initial_z = pose.position.z
+            timer = arm_and_stream(3, [pose.position.x, pose.position.y, initial_z + 0.01, roll, pitch, yaw])
+            try:
+                self.until(lambda: self.state.tool_pose.position.z > initial_z + 0.005)
+            finally:
+                self.node.destroy_timer(timer)
+            statuses.clear()
+            self.until(lambda: has_status(0) and self.control.ctrl_state == 'idle')
+
     def test_global_simulation_clock_accelerates_physics_and_controllers(self):
         self.start(['ros2', 'launch', 'fer_bringup', 'fer.launch.py',
                     f'namespace:={self.namespace}', 'isSim:=true', 'simTimeScale:=2.0'])

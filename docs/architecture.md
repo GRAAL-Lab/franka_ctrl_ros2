@@ -241,14 +241,28 @@ transforms. Display geometry stays in the base frame, and the measured tool
 transform comes from feedback. Plane markers
 use the same normal/offset geometry as the selected KCL configuration.
 
-`FrankaTCPBridge` contains an `ArmCommandParser` and independent 100 Hz command
-and feedback timers. It buffers incomplete TCP frames and partial writes, bounds
+`FrankaTCPBridge` contains an `ArmCommandParser`, a 100 Hz wall timer for TCP
+commands, a 100 Hz ROS-clock feedback timer, and a configurable wall timer for
+UDP references (250 Hz by default). It buffers incomplete TCP frames and partial writes, bounds
 pending service requests and output queues, and accepts reconnections. The
 packed `ArmProtocol` header uses command IDs and payload framing;
 FER joint arrays contain exactly seven entries. Reports stream asynchronously
 from ROS feedback. The parser translates binary commands into the same ROS2
 service used by ROS2 clients and RViz. `dummy_client_node` monitors this protocol
 and can send stop explicitly.
+
+Header-only TCP commands enable or disable UDP reference ownership. Enable
+requires fresh enabled idle control and returns a new session token over TCP.
+`UdpReferenceSession` validates exact datagram sizes, finite joint/Cartesian
+references and strictly increasing sequence numbers. The bridge pins the first
+valid sender, coalesces references, and sends at most one reference service
+request at a time through the same ROS client as TCP commands. TCP feedback and
+gripper commands continue while TCP arm motion is rejected. Revocation clears
+unsent references and queues stop after previously issued references; outstanding
+requests fence the next session. The steady-clock UDP watchdog, TCP disconnect,
+reference rejection, and lost/inactive/faulted feedback revoke ownership. Socket
+polling and this watchdog continue while ROS time is paused. See the README for
+the wire layout and the two-process Python example.
 
 Namespaces separate ROS names. Multiple arms also require distinct base/tool
 frame IDs and matching frame parameters across their nodes.

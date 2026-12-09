@@ -41,6 +41,10 @@ def generate_launch_description():
         DeclareLaunchArgument('with_tcp', default_value='false'),
         DeclareLaunchArgument('tcp_host', default_value='127.0.0.1'),
         DeclareLaunchArgument('tcp_port', default_value='9999'),
+        DeclareLaunchArgument('udp_host', default_value=LaunchConfiguration('tcp_host')),
+        DeclareLaunchArgument('udp_port', default_value='10000'),
+        DeclareLaunchArgument('udp_reference_rate', default_value='250.0'),
+        DeclareLaunchArgument('udp_timeout', default_value='0.3'),
         DeclareLaunchArgument(
             'controller_config', default_value=package_file('fer_ctrl', 'conf/controller.yaml')),
         DeclareLaunchArgument('kcl_config', default_value=package_file('fer_ctrl', 'conf/kcl_fer.conf')),
@@ -81,6 +85,10 @@ def generate_launch_description():
                 'use_sim_time': ParameterValue(is_sim, value_type=bool),
                 'host': LaunchConfiguration('tcp_host'),
                 'port': ParameterValue(LaunchConfiguration('tcp_port'), value_type=int),
+                'udp_host': LaunchConfiguration('udp_host'),
+                'udp_port': ParameterValue(LaunchConfiguration('udp_port'), value_type=int),
+                'udp_reference_rate': ParameterValue(LaunchConfiguration('udp_reference_rate'), value_type=float),
+                'udp_timeout': ParameterValue(LaunchConfiguration('udp_timeout'), value_type=float),
             }],
         ),
         Node(

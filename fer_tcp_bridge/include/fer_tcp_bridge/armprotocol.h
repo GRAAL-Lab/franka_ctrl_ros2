@@ -56,6 +56,8 @@ enum CmdMsgId : uint32_t {
     GRIPPER_GRASP,
     GRIPPER_LOCK,
     ARM_RECOVER,
+    UDP_REFERENCE_ENABLE,
+    UDP_REFERENCE_DISABLE,
     MAX_CMD_MSG_ID
 };
 /** @brief Stable report identifiers, including retained legacy identifiers. */
@@ -66,8 +68,11 @@ enum RptMsgId : uint32_t {
     MOTORS_CURRENT,
     LIMIT_SWITCHES_STATE,
     GRIPPER_LOCKED,
+    UDP_REFERENCE_STATUS,
     MAX_RPT_MSG_ID
 };
+/** @brief UDP ownership state; enable/disable commands are header-only TCP commands. */
+enum UdpReferenceState : uint32_t { UDP_OFF = 0, UDP_ARMED, UDP_STREAMING, UDP_STOPPING };
 
 // Native little-endian integers/doubles, with no struct padding.
 // length is the payload size, excluding the 12-byte header. Angles use radians.
@@ -160,6 +165,13 @@ struct GripperLocked {
     ArmProtocolHeader header;
     int32_t isLocked;
 };
+/** @brief TCP UDP-mode acknowledgement; session is zero when off/stopping, port is the bound UDP port. */
+struct UdpReferenceStatus {
+    ArmProtocolHeader header;
+    uint64_t session;
+    UdpReferenceState state;
+    uint32_t port;
+};
 /** @brief Storage for a header-only command or the largest supported command payload. */
 union ArmCommandMessage {
     ArmProtocolHeader header;
@@ -181,6 +193,7 @@ union ArmReportMessage {
     ArmStatus armStatus;
     MotorsCurrent motorCurrent;
     GripperLocked gripperLocked;
+    UdpReferenceStatus udpReferenceStatus;
 };
 #pragma pack(pop)
 
@@ -189,6 +202,7 @@ inline constexpr std::size_t MAX_COMMAND_PAYLOAD = sizeof(ArmCommandMessage) - H
 inline constexpr std::size_t MAX_REPORT_PAYLOAD = sizeof(ArmReportMessage) - HEADER_SIZE;
 static_assert(HEADER_SIZE == 12 && sizeof(double) == 8);
 static_assert(sizeof(JointsMoveAbs) == 68 && sizeof(EffectorMoveRel) == 64);
+static_assert(sizeof(UdpReferenceStatus) == 28);
 
 inline const std::map<CmdMsgId, std::string> CmdMsgIdStringMap = { { EMERGENCY_STOP, "EMERGENCY_STOP" },
     { ARM_HOMING, "ARM_HOMING" }, { ARM_PARK, "ARM_PARK" }, { ARM_READY, "ARM_READY" },
@@ -197,12 +211,14 @@ inline const std::map<CmdMsgId, std::string> CmdMsgIdStringMap = { { EMERGENCY_S
     { JOINTS_MOVE_ABS, "JOINTS_MOVE_ABS" }, { JOINT_MOVE_ABS, "JOINT_MOVE_ABS" },
     { JOINT_MOVE_REL, "JOINT_MOVE_REL" }, { JOINT_MOVE_VEL, "JOINT_MOVE_VEL" },
     { GRIPPER_MOVE, "GRIPPER_MOVE" }, { GRIPPER_OPEN, "GRIPPER_OPEN" }, { GRIPPER_CLOSE, "GRIPPER_CLOSE" },
-    { GRIPPER_GRASP, "GRIPPER_GRASP" }, { GRIPPER_LOCK, "GRIPPER_LOCK" }, { ARM_RECOVER, "ARM_RECOVER" } };
+    { GRIPPER_GRASP, "GRIPPER_GRASP" }, { GRIPPER_LOCK, "GRIPPER_LOCK" }, { ARM_RECOVER, "ARM_RECOVER" },
+    { UDP_REFERENCE_ENABLE, "UDP_REFERENCE_ENABLE" }, { UDP_REFERENCE_DISABLE, "UDP_REFERENCE_DISABLE" } };
 
 inline const std::map<RptMsgId, std::string> RptMsgIdStringMap
     = { { ARM_STATUS, "ARM_STATUS" }, { JOINTS_POSITION, "JOINTS_POSITION" },
           { EFFECTOR_POSITION, "EFFECTOR_POSITION" }, { MOTORS_CURRENT, "MOTORS_CURRENT" },
-          { LIMIT_SWITCHES_STATE, "LIMIT_SWITCHES_STATE" }, { GRIPPER_LOCKED, "GRIPPER_LOCKED" } };
+          { LIMIT_SWITCHES_STATE, "LIMIT_SWITCHES_STATE" }, { GRIPPER_LOCKED, "GRIPPER_LOCKED" },
+          { UDP_REFERENCE_STATUS, "UDP_REFERENCE_STATUS" } };
 
 }
 

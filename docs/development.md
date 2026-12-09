@@ -20,6 +20,7 @@ the control-cycle order explicit.
 | A new task | `fer_ctrl/{include,src}/fer_ctrl/tasks` and `TaskPriorityController::CreateTasks` |
 | ROS names and transport conversions | `fer_msgs/include/fer_msgs` |
 | TCP translation and framing | `ArmCommandParser` and `FrankaTCPBridge` |
+| UDP reference wire format and session validation | `UdpReferenceSession`; socket polling and TCP ownership in `FrankaTCPBridge` |
 
 Use RML definitions directly: `Eigen::TransformationMatrix`,
 `Eigen::RotationMatrix`, `Eigen::Vector6d` and `rml::EulerRPY`. The seven-joint
@@ -39,7 +40,9 @@ The simulator owns `/clock`. Its wall timer advances one fixed simulation step;
 watchdog and lifecycle transitions, and `AdvanceArm` subdivides the physics step
 into intervals of at most 1 ms. Both physics and gripper motion use simulated
 seconds. Controller, visualization geometry/TF and bridge timers use the ROS node
-clock. Interactive marker delivery uses a separate wall timer at
+clock, except bridge socket polling and its UDP watchdog, which use wall/steady
+time so paused simulation cannot retain network ownership. Interactive marker
+delivery uses a separate wall timer at
 `interactive_marker_rate` to stay below RViz's display cadence.
 
 `TaskPriorityController` receives time from its caller. With simulation enabled,
@@ -63,7 +66,8 @@ colcon build --symlink-install --cmake-args \
 colcon test --executor sequential --return-code-on-test-failure
 colcon test-result --verbose
 source install/local_setup.bash
-ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST python3 src/franka_control/tests/test_simulation.py
+ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST python3 src/franka_ctrl_ros2/tests/test_simulation.py
+ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST python3 src/franka_ctrl_ros2/tests/test_udp_bridge.py
 ```
 
 From the repository root, `doxygen Doxyfile` generates the header reference in
