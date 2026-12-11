@@ -96,8 +96,7 @@ private:
     /** @brief Latch an error, clear the enable request and store its message under the error mutex. */
     void SetError(const std::string& message);
     /**
-     * @brief RunRobotThread queued libfranka error recovery on the control thread and update the
-     * recovery/error flags.
+     * @brief Execute queued libfranka error recovery on the control thread and update recovery flags.
      */
     void Recover();
 
@@ -122,6 +121,7 @@ private:
     std::atomic<bool> ready_ { false };
     std::atomic<bool> controlActive_ { false };
 
+    // Only the robot thread and its torque callback access this control-loop state.
     ControlReference controlReference_;
     JointReference jointReference_;
     bool stopping_ = false;
@@ -130,8 +130,8 @@ private:
     bool stopTimedOut_ = false;
     double stopStartTime_ = 0.0;
 
-    LatestValue<ControlReference> commandBuffer_;
-    LatestValue<FeedbackSnapshot> feedbackBuffer_;
+    LatestValue<ControlReference> commandBuffer_; // ROS executor to robot thread.
+    LatestValue<FeedbackSnapshot> feedbackBuffer_; // Robot thread to ROS executor.
     std::mutex errorMutex_;
     std::string errorMessage_;
     std::thread controlThread_;

@@ -156,17 +156,20 @@ void FrankaTCPBridge::HandleCommand()
             commandMessage_.header.msgId);
         return;
     }
-    bool motion = request.command_type.compare(0, 5, "move_") == 0;
-    bool interrupt = request.command_type == "stop" || request.command_type == "disable"
+    const bool isMotionCommand = request.command_type.compare(0, 5, "move_") == 0;
+    const bool isInterruptCommand = request.command_type == "stop" || request.command_type == "disable"
         || request.command_type == "recover";
-    bool lifecycle = interrupt || request.command_type == "park" || request.command_type == "unpark"
-        || request.command_type == "enable";
-    if ((motion && udpSession_.State() != UDP_OFF) || ((motion || (lifecycle && !interrupt)) && stopBarrier_)) {
+    const bool isLifecycleCommand = isInterruptCommand || request.command_type == "park"
+        || request.command_type == "unpark" || request.command_type == "enable";
+    const bool motionBlockedByUdp = isMotionCommand && udpSession_.State() != UDP_OFF;
+    const bool commandWaitsForUdpStop
+        = stopBarrier_ && (isMotionCommand || (isLifecycleCommand && !isInterruptCommand));
+    if (motionBlockedByUdp || commandWaitsForUdpStop) {
         RCLCPP_WARN(get_logger(), "[TCP Bridge] Disable UDP and wait for its stop before sending TCP arm motion");
         QueueUdpStatus();
         return;
     }
-    if (lifecycle) {
+    if (isLifecycleCommand) {
         DisableUdp("TCP arm command took control");
         SendPendingStop();
     }
@@ -212,6 +215,7 @@ void FrankaTCPBridge::UdpLoop()
         if (reference) {
             udpSender_ = sender;
             udpSenderPinned_ = true;
+            // Replace unsent references so a busy ROS service cannot build up a backlog.
             latestReference_ = std::move(reference);
             statusChanged |= previous != udpSession_.State();
         }
@@ -249,6 +253,7 @@ void FrankaTCPBridge::SendPendingStop()
             stopRequested_ = false;
         }
     }
+    // Keep motion gated until the stop and any earlier service requests leave the pending queue.
     if (stopBarrier_ && !stopRequested_ && !armCommandParser_.HasPendingCommands()) {
         stopBarrier_ = false;
         QueueUdpStatus();
@@ -270,8 +275,8 @@ bool FrankaTCPBridge::ReadCommandFrame()
 {
     std::array<uint8_t, RECEIVE_CHUNK_SIZE> input;
     boost::system::error_code error;
-    std::size_t count = socket_.read_some(boost::asio::buffer(input), error);
-    receiveBuffer_.insert(receiveBuffer_.end(), input.begin(), input.begin() + count);
+    const std::size_t bytesRead = socket_.read_some(boost::asio::buffer(input), error);
+    receiveBuffer_.insert(receiveBuffer_.end(), input.begin(), input.begin() + bytesRead);
     if (error && error != boost::asio::error::would_block && error != boost::asio::error::try_again) {
         Disconnect();
         return false;
@@ -290,7 +295,8 @@ bool FrankaTCPBridge::ReadCommandFrame()
         Disconnect();
         return false;
     }
-    std::size_t frameSize = ArmProtocol::HEADER_SIZE + header.length;
+    // TCP reads can split a frame or contain more than one. Keep the remaining bytes for the next call.
+    const std::size_t frameSize = ArmProtocol::HEADER_SIZE + header.length;
     if (receiveBuffer_.size() < frameSize) {
         return false;
     }
@@ -341,6 +347,7 @@ void FrankaTCPBridge::QueueRobotReports()
     using namespace ArmProtocol;
     ArmReportMessage report {};
     report.header = { 0, JOINTS_POSITION, sizeof(JointsPosition) - HEADER_SIZE };
+    // The legacy protocol puts a gripper-opening percentage after the seven joint angles.
     std::array<double, ARM_JOINTS + 1> position;
     std::copy_n(stateData_.joint_state.position.begin(), ARM_JOINTS, position.begin());
     position[ARM_JOINTS] = gripperState_.max_width > 0.0

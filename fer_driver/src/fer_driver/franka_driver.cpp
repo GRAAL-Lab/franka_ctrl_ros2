@@ -201,13 +201,14 @@ void FrankaDriver::RunControlLoop()
 franka::Torques FrankaDriver::ComputeTorqueCommand(const franka::RobotState& state, franka::Duration period)
 {
     commandBuffer_.Consume(controlReference_);
-    double currentTime = SteadyTime();
-    double sampleTime = period.toSec();
-    bool expired = currentTime - controlReference_.receivedTime > commandTimeout_;
-    bool stopRequested = !running_.load() || !enableRequested_.load() || !controlReference_.enabled || expired
-        || hasError_.load();
-    watchdogExpired_ |= expired;
+    const double currentTime = SteadyTime();
+    const double sampleTime = period.toSec();
+    const bool referenceExpired = currentTime - controlReference_.receivedTime > commandTimeout_;
+    const bool stopRequested = !running_.load() || !enableRequested_.load() || !controlReference_.enabled
+        || referenceExpired || hasError_.load();
+    watchdogExpired_ |= referenceExpired;
     if (stopRequested && !stopping_) {
+        // Latch the stop and seed deceleration from the reference used in the previous cycle.
         stopping_ = true;
         stopStartTime_ = currentTime;
         enableRequested_.store(false);
@@ -227,6 +228,7 @@ franka::Torques FrankaDriver::ComputeTorqueCommand(const franka::RobotState& sta
     FeedbackSnapshot snapshot = CaptureFeedback(state, true);
     feedbackBuffer_.Publish(snapshot);
     if (sampleTime <= 0.0) {
+        // Hold the last commanded torque until there is a positive control interval.
         return franka::Torques(state.tau_J_d);
     }
 

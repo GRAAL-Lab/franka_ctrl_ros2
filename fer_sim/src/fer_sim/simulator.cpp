@@ -85,6 +85,7 @@ void Simulator::InitializeROSInterfaces()
     gripperCommandService_ = create_service<fer_msgs::srv::DriverCommand>(
         topicnames::gripper_command, std::bind(&Simulator::HandleGripperCommand, this, _1, _2));
     clockPub_ = create_publisher<rosgraph_msgs::msg::Clock>("/clock", rclcpp::ClockQoS());
+    // The wall timer drives /clock. The time scale changes the wall period only.
     const double wallPeriod = 1.0 / (loopRate_ * simTimeScale_);
     if (!std::isfinite(wallPeriod) || wallPeriod < 1e-9) {
         throw std::invalid_argument("simTimeScale produces an invalid timer period");
@@ -200,15 +201,16 @@ void Simulator::UpdateControlState(double currentTime)
         stopping_ = true;
         controlRequested_ = false;
         stopStartTime_ = currentTime;
+        // Continue from the current reference so deceleration starts without a jump.
         stopReferenceGenerator_->SetReference(jointReference_);
     }
 }
 
 void Simulator::AdvanceArm(double sampleTime)
 {
-    const int substeps = static_cast<int>(std::ceil(sampleTime / MAX_PHYSICS_STEP));
-    for (int index = 0; index < substeps && controlActive_; ++index) {
-        IntegrateArmStep(sampleTime / substeps);
+    const int substepCount = static_cast<int>(std::ceil(sampleTime / MAX_PHYSICS_STEP));
+    for (int substep = 0; substep < substepCount && controlActive_; ++substep) {
+        IntegrateArmStep(sampleTime / substepCount);
     }
 }
 
@@ -230,12 +232,13 @@ void Simulator::IntegrateArmStep(double sampleTime)
     }
 
     commandedTorque_ = torque;
-    JointVector acceleration
+    // The simulated plant has diagonal inertia and viscous damping.
+    const JointVector acceleration
         = (commandedTorque_ - jointDamping_.cwiseProduct(jointVelocity_)).cwiseQuotient(jointInertia_);
     jointVelocity_ += acceleration * sampleTime;
     jointPosition_ += jointVelocity_ * sampleTime;
     for (std::size_t joint = 0; joint < ARM_JOINTS; ++joint) {
-        double limitedPosition
+        const double limitedPosition
             = std::clamp(jointPosition_[joint], JointLimitsMin()[joint], JointLimitsMax()[joint]);
         if (limitedPosition != jointPosition_[joint]) {
             jointPosition_[joint] = limitedPosition;
@@ -243,7 +246,8 @@ void Simulator::IntegrateArmStep(double sampleTime)
         }
     }
 
-    bool referenceStopped = jointReference_.velocity.cwiseAbs().maxCoeff() < 1e-4
+    // Keep reporting active control until both the reference and the arm have settled.
+    const bool referenceStopped = jointReference_.velocity.cwiseAbs().maxCoeff() < 1e-4
         && jointReference_.acceleration.cwiseAbs().maxCoeff() < 1e-3;
     if (stopping_ && referenceStopped && jointVelocity_.cwiseAbs().maxCoeff() < 0.01
         && simulationTime_.seconds() - stopStartTime_ > 0.1) {

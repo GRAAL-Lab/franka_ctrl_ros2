@@ -164,6 +164,7 @@ void RobotVisualizer::UpdateToolControlMarker()
     if (!receivingFeedback_ || now().seconds() - lastFeedbackTime_ > 0.2) {
         return;
     }
+    // Preserve the user's preview through the drag and the controller's reply.
     if (!dragging_ && !commandQueued_ && !pendingCommand_) {
         const auto pose = controlData_.ctrl_state == "move_cartesian" ? controlData_.target_pose
                                                                       : PoseToMessage(toolFrame_);
@@ -197,6 +198,7 @@ void RobotVisualizer::ProcessToolCommand(bool feedbackFresh)
             RCLCPP_WARN(get_logger(), "Controller service timed out");
         }
     }
+    // Let the pending request finish or time out before sending the next goal.
     if (commandQueued_ && !pendingCommand_) {
         if (!feedbackFresh) {
             commandQueued_ = false;

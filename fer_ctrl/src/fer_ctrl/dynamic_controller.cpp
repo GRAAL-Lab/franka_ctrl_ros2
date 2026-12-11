@@ -112,7 +112,7 @@ const JointReference& JointReferenceGenerator::Run(
         const double maximumAccelerationChange = settings.maxJointJerk * sampleTime;
         reference_.acceleration[joint]
             += std::clamp(accelerationChange, -maximumAccelerationChange, maximumAccelerationChange);
-        // Trapezoidal integration keeps position continuous across reference changes.
+        // Integrate position using the average velocity before and after this step.
         const double previousVelocity = reference_.velocity[joint];
         reference_.velocity[joint] += reference_.acceleration[joint] * sampleTime;
         reference_.velocity[joint]
@@ -152,6 +152,7 @@ bool DynamicController::ComputeTorques(const JointReference& reference, const Jo
         || (massMatrix - massMatrix.transpose()).norm() > 1e-6) {
         return false;
     }
+    // The symmetric inertia matrix must also be positive definite.
     Eigen::LDLT<JointMatrix> massFactorization(massMatrix);
     if (massFactorization.info() != Eigen::Success || (massFactorization.vectorD().array() <= 0.0).any()) {
         return false;
@@ -160,22 +161,25 @@ bool DynamicController::ComputeTorques(const JointReference& reference, const Jo
     JointVector positionError = reference.position - jointPosition;
     positionError = positionError.cwiseMax(-settings.maxTrackingError).cwiseMin(settings.maxTrackingError);
     const JointVector velocityError = reference.velocity - jointVelocity;
-    const JointVector feedbackCorrection = settings.positionGain.cwiseProduct(positionError)
+    const JointVector trackingCorrection = settings.positionGain.cwiseProduct(positionError)
         + settings.velocityGain.cwiseProduct(velocityError);
+    // Both modes omit gravity because libfranka compensates it internally.
     if (settings.controlMode == "ComputedTorque") {
-        commandedTorque = massMatrix * (reference.acceleration + feedbackCorrection) + coriolis;
+        // Computed torque applies the correction in joint acceleration units.
+        commandedTorque = massMatrix * (reference.acceleration + trackingCorrection) + coriolis;
     } else {
-        commandedTorque = feedbackCorrection + coriolis;
+        // Joint impedance applies the correction directly in torque units.
+        commandedTorque = trackingCorrection + coriolis;
     }
     if (!commandedTorque.allFinite()) {
         return false;
     }
 
-    // libfranka compensates gravity internally. Adding model.gravity() here would count it twice.
+    // Bound the target torque, then limit how far it can move from the previous command.
     for (std::size_t joint = 0; joint < ARM_JOINTS; ++joint) {
-        double limitedTorque
+        const double limitedTorque
             = std::clamp(commandedTorque[joint], -settings.torqueLimit[joint], settings.torqueLimit[joint]);
-        double maximumChange = settings.torqueRateLimit[joint] * sampleTime;
+        const double maximumChange = settings.torqueRateLimit[joint] * sampleTime;
         commandedTorque[joint] = std::clamp(
             limitedTorque, previousTorque[joint] - maximumChange, previousTorque[joint] + maximumChange);
     }

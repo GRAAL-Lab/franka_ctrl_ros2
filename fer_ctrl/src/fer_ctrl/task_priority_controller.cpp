@@ -205,9 +205,10 @@ CommandResult TaskPriorityController::ExecuteCommand(const CommandRequest& reque
     if (commandsMap_.count(commandName) == 0) {
         return { false, "Unsupported command: " + request.commandType };
     }
-    const bool canInterruptMotion
+    // Stop, disable and recovery bypass the feedback freshness check.
+    const bool isInterruptCommand
         = commandName == "disable" || commandName == "stop" || commandName == "recover";
-    if (!canInterruptMotion && !HasFreshFeedback(currentTime)) {
+    if (!isInterruptCommand && !HasFreshFeedback(currentTime)) {
         return { false, "No fresh robot feedback" };
     }
     if (!controllerFsm_.CommandAllowed(commandName)) {
@@ -216,12 +217,12 @@ CommandResult TaskPriorityController::ExecuteCommand(const CommandRequest& reque
     if (commandName == "recover" && robotInfo_->feedback.controlActive) {
         return { false, "Disable and wait for control to stop before recovery" };
     }
-    if (!canInterruptMotion && commandName != "enable"
+    if (!isInterruptCommand && commandName != "enable"
         && (!robotInfo_->feedback.controlActive || robotInfo_->feedback.hasError)) {
         return { false, "Enable the controller before moving" };
     }
 
-    if (canInterruptMotion && controllerFsm_.GetNextStateName() != GetState()) {
+    if (isInterruptCommand && controllerFsm_.GetNextStateName() != GetState()) {
         // SetNextState(current) is a no-op in FSM. Reset its pending target so
         // stop/disable/recover can cancel a transition before the timer applies it.
         controllerFsm_.SetInitState(GetState());
@@ -251,12 +252,13 @@ void TaskPriorityController::ApplyJointLimits(ControlOutput& output)
         const double position = robotInfo_->feedback.jointPosition[joint];
         const double margin = configuration_->jointLimitMargin;
         // Reduce outward velocity near a limit while always allowing a joint to retreat.
-        double lower = std::min(0.0, -(position - JointLimitsMin()[joint] - margin));
-        double upper = std::max(0.0, JointLimitsMax()[joint] - margin - position);
-        lower = std::max(lower, configuration_->saturationMin[joint]);
-        upper = std::min(upper, configuration_->saturationMax[joint]);
-        double limitedVelocity = std::clamp(output.jointVelocity[joint], lower, upper);
-        output.jointLimitActive |= limitedVelocity != output.jointVelocity[joint];
+        const double lowerBound = std::min(0.0, -(position - JointLimitsMin()[joint] - margin));
+        const double upperBound = std::max(0.0, JointLimitsMax()[joint] - margin - position);
+        const double minVelocity = std::max(lowerBound, configuration_->saturationMin[joint]);
+        const double maxVelocity = std::min(upperBound, configuration_->saturationMax[joint]);
+        const double solvedVelocity = output.jointVelocity[joint];
+        const double limitedVelocity = std::clamp(solvedVelocity, minVelocity, maxVelocity);
+        output.jointLimitActive |= limitedVelocity != solvedVelocity;
         output.jointVelocity[joint] = limitedVelocity;
     }
 }
@@ -265,7 +267,10 @@ ControlOutput TaskPriorityController::Run(double currentTime)
 {
     ControlOutput output;
     robotInfo_->currentTime = currentTime;
+    // TPIK uses milliseconds for action transitions. The FSM uses seconds.
     actionManager_->Time(static_cast<long>(currentTime * 1000.0));
+    // Apply pending transitions before the state runs. State execution can queue
+    // another transition for the next cycle.
     controllerFsm_.SwitchState();
     controllerFsm_.ProcessEventQueue();
     if (GetState() == ID::states::disabling) {
@@ -291,6 +296,7 @@ ControlOutput TaskPriorityController::Run(double currentTime)
     robotInfo_->jointError = 0.0;
     robotInfo_->linearError = 0.0;
     robotInfo_->angularError = 0.0;
+    // Let the active state set references before refreshing task values and Jacobians.
     controllerFsm_.ExecuteState();
     UpdateTasks();
     const std::string state = GetState();
@@ -303,6 +309,7 @@ ControlOutput TaskPriorityController::Run(double currentTime)
         }
         ApplyJointLimits(output);
     } else {
+        // Advance action blending even while the solver is idle.
         actionManager_->ComputeActionTransitionActivation();
     }
     output.jointError = robotInfo_->jointError;

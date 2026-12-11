@@ -78,9 +78,11 @@ void DynamicControlNode::Run()
         = receivingFeedback_ && currentTime - lastFeedbackTime_ <= configuration_.feedbackTimeout;
     const bool commandFresh
         = receivingCommands_ && currentTime - lastCommandTime_ <= configuration_.commandTimeout;
-    const bool enabled = feedbackFresh && commandFresh && controlRequested_ && !driverError_;
+    const bool referenceEnabled = feedbackFresh && commandFresh && controlRequested_ && !driverError_;
 
-    if (!enabled || !controlActive_) {
+    // Publish an enabled hold reference while the driver starts torque control.
+    // Start integrating velocity requests once feedback acknowledges that control is active.
+    if (!referenceEnabled || !controlActive_) {
         referenceGenerator_->Reset(jointPosition_);
     } else {
         referenceGenerator_->Run(requestedVelocity_, jointPosition_, sampleTime);
@@ -91,12 +93,12 @@ void DynamicControlNode::Run()
         status = "Waiting for fresh robot feedback";
     } else if (!commandFresh) {
         status = "Kinematic command timeout";
-    } else if (!enabled) {
+    } else if (!referenceEnabled) {
         status = "Dynamic control disabled";
     } else if (!controlActive_) {
         status = "Waiting for torque control acknowledgement";
     }
-    PublishControl(enabled, status);
+    PublishControl(referenceEnabled, status);
 }
 
 void DynamicControlNode::PublishControl(bool enabled, const std::string& status)

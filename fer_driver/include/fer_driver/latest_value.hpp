@@ -28,6 +28,7 @@ public:
     void Publish(const Value& value)
     {
         slots_[writeSlot_] = value;
+        // Publish the completed slot and reclaim the old middle slot for the next write.
         const unsigned previousMiddle
             = middleSlot_.exchange(writeSlot_ | NEW_VALUE_FLAG, std::memory_order_acq_rel);
         writeSlot_ = previousMiddle & SLOT_INDEX_MASK;
@@ -44,6 +45,7 @@ public:
         if ((middleSlot_.load(std::memory_order_acquire) & NEW_VALUE_FLAG) == 0) {
             return false;
         }
+        // Give back the old read slot before taking ownership of the published slot.
         const unsigned previousMiddle = middleSlot_.exchange(readSlot_, std::memory_order_acq_rel);
         readSlot_ = previousMiddle & SLOT_INDEX_MASK;
         value = slots_[readSlot_];

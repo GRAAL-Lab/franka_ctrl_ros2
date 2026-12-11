@@ -38,7 +38,7 @@ std::optional<fer_msgs::srv::ControlCommand::Request> UdpReferenceSession::Accep
         || (state_ == ArmProtocol::UDP_STREAMING && header.sequence <= sequence_)) {
         return std::nullopt;
     }
-    std::size_t count = 7;
+    std::size_t valueCount = 7;
     fer_msgs::srv::ControlCommand::Request request;
     request.frame_type = request.BASE;
     switch (header.type) {
@@ -50,16 +50,16 @@ std::optional<fer_msgs::srv::ControlCommand::Request> UdpReferenceSession::Accep
         break;
     case CARTESIAN_POSE:
         request.command_type = "move_cartesian";
-        count = 6;
+        valueCount = 6;
         break;
     default:
         return std::nullopt;
     }
-    if (size != sizeof(Header) + count * sizeof(double)) {
+    if (size != sizeof(Header) + valueCount * sizeof(double)) {
         return std::nullopt;
     }
     std::array<double, 7> values {};
-    std::memcpy(values.data(), bytes + sizeof(Header), count * sizeof(double));
+    std::memcpy(values.data(), bytes + sizeof(Header), valueCount * sizeof(double));
     if (!std::all_of(values.begin(), values.end(), [](double value) { return std::isfinite(value); })) {
         return std::nullopt;
     }
@@ -69,6 +69,7 @@ std::optional<fer_msgs::srv::ControlCommand::Request> UdpReferenceSession::Accep
     } else {
         request.joint_setpoint.assign(values.begin(), values.end());
     }
+    // Only accepted references advance the sequence and refresh the watchdog.
     sequence_ = header.sequence;
     lastPacket_ = now;
     state_ = ArmProtocol::UDP_STREAMING;
