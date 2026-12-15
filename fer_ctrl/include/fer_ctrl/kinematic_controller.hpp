@@ -66,6 +66,7 @@ private:
 
     std::unique_ptr<TaskPriorityController> controller_;
     std::string baseFrame_;
+    std::string lastLoggedState_;
     std::string toolFrame_;
     std::string goalFrame_;
     std::vector<PendingDriverRequest> pendingRequests_;

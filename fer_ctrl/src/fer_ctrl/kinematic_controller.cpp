@@ -72,7 +72,16 @@ void KinematicController::HandleStateData(const fer_msgs::msg::StateData& messag
         feedback.ready = message.ready;
         feedback.controlActive = message.control_active;
         feedback.hasError = message.has_error;
-        if (!controller_->SetFeedback(feedback, now().seconds()) || !feedback.connected) {
+        feedback.enablePending = message.enable_pending;
+        if (!controller_->SetFeedback(feedback, now().seconds())) {
+            RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 2000, "[KCL] Feedback rejected: %s",
+                controller_->GetRobotInfo().status.c_str());
+            return;
+        }
+        if (!feedback.connected) {
+            RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 2000,
+                "[KCL] Driver reports no robot connection (ready=%d, error=\"%s\")", feedback.ready,
+                message.error.c_str());
             return;
         }
 
@@ -208,6 +217,12 @@ void KinematicController::Run()
 {
     try {
         ControlOutput output = controller_->Run(now().seconds());
+        const std::string state = controller_->GetState();
+        if (state != lastLoggedState_) {
+            RCLCPP_INFO(get_logger(), "[KCL] State %s -> %s: %s", lastLoggedState_.c_str(), state.c_str(),
+                controller_->GetRobotInfo().status.c_str());
+            lastLoggedState_ = state;
+        }
         CheckDriverResponses();
         PublishControl(output);
         PublishTasksInfo(output);

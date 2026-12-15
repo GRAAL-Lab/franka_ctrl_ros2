@@ -6,7 +6,7 @@ Panels:
       Expanded:
         - /Frames1
       Splitter Ratio: 0.5382353067398071
-    Tree Height: 582
+    Tree Height: 483
 Visualization Manager:
   Class: ""
   Displays:
@@ -55,8 +55,6 @@ Visualization Manager:
       Value: true
     - Class: rviz_default_plugins/TF
       Enabled: true
-      Filter (blacklist): ""
-      Filter (whitelist): ""
       Frame Timeout: 15
       Frames:
         All Enabled: true
@@ -114,7 +112,7 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 1.6688194274902344
+      Distance: 1.9469234943389893
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
@@ -129,18 +127,18 @@ Visualization Manager:
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.5100000500679016
+      Pitch: 0.2900002598762512
       Target Frame: <Fixed Frame>
       Value: Orbit (rviz_default_plugins)
-      Yaw: 1.0100064277648926
+      Yaw: 2.53000807762146
     Saved: ~
 Window Geometry:
   Displays:
     collapsed: false
-  Height: 810
+  Height: 704
   Hide Left Dock: false
   Hide Right Dock: false
-  QMainWindow State: 000000ff00000000fd000000010000000000000156000002ccfc0200000001fb000000100044006900730070006c006100790073010000003f000002cc000000cc00ffffff000003ab000002cc00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
-  Width: 1287
-  X: 579
-  Y: 134
+  QMainWindow State: 000000ff00000000fd00000001000000000000015600000266fc0200000001fb000000100044006900730070006c006100790073010000003d00000266000000c900ffffff0000026a0000026600000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  Width: 966
+  X: 58
+  Y: 27

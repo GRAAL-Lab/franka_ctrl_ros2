@@ -53,7 +53,9 @@ fsm::retval MoveCartesian::Execute()
         return ChangeState(ID::states::idle, "Cartesian goal reached");
     }
     if (robotInfo->currentTime - robotInfo->stateEntryTime > configuration->moveTimeout) {
-        return ChangeState(ID::states::idle, "Cartesian move timed out");
+        return ChangeState(ID::states::idle,
+            "Cartesian move timed out (linear error " + std::to_string(robotInfo->linearError)
+                + " m, angular error " + std::to_string(robotInfo->angularError) + " rad)");
     }
     return fsm::ok;
 }

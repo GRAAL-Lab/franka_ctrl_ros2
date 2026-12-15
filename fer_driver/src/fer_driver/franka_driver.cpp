@@ -91,12 +91,12 @@ void FrankaDriver::HandleDriverCommand(fer_msgs::srv::DriverCommand::Request::Sh
         enableRequested_.store(false);
         response->message = "Disable requested";
     } else if (request->command_type == "enable") {
-        if (hasError_.load() || recovering_.load() || controlActive_.load() || !ready_.load()) {
+        if (hasError_.load() || recovering_.load() || controlActive_.load() || !connected_.load()) {
             response->success = false;
-            response->message = "Driver is not ready, already controlling, or recovery is required";
+            response->message = "Driver is not connected, already controlling, or recovery is required";
         } else {
             enableRequested_.store(true);
-            response->message = "Enable accepted; waiting for fresh dynamic references";
+            response->message = "Enable accepted; control starts when the robot is ready";
         }
     } else if (request->command_type == "recover") {
         if (!connected_.load()) {
@@ -152,7 +152,8 @@ void FrankaDriver::RunRobotThread()
             }
             commandBuffer_.Consume(controlReference_);
             bool commandFresh = SteadyTime() - controlReference_.receivedTime <= commandTimeout_;
-            if (enableRequested_.load() && !hasError_.load() && controlReference_.enabled && commandFresh) {
+            if (enableRequested_.load() && ready_.load() && !hasError_.load() && controlReference_.enabled
+                && commandFresh) {
                 RunControlLoop();
             } else {
                 snapshot = CaptureFeedback(robot_->readOnce(), false);
@@ -183,6 +184,7 @@ void FrankaDriver::RunControlLoop()
     jointReference_.velocity = Eigen::Map<const JointVector>(controlReference_.velocity.data());
     jointReference_.acceleration = Eigen::Map<const JointVector>(controlReference_.acceleration.data());
     controlActive_.store(true);
+    bool pausedByUserStop = false;
     try {
         robot_->control(std::bind(&FrankaDriver::ComputeTorqueCommand, this, _1, _2), true, 100.0);
         if (watchdogExpired_) {
@@ -193,10 +195,25 @@ void FrankaDriver::RunControlLoop()
             SetError("Torque control stop did not settle before timeout");
         }
     } catch (const std::exception& exception) {
-        SetError(exception.what());
+        // Releasing the enabling device aborts the session; keep the enable request and resume later.
+        franka::RobotMode mode = franka::RobotMode::kIdle;
+        try {
+            mode = robot_->readOnce().robot_mode;
+        } catch (const std::exception&) {
+        }
+        pausedByUserStop = mode == franka::RobotMode::kUserStopped || mode == franka::RobotMode::kOther;
+        if (pausedByUserStop) {
+            RCLCPP_WARN(get_logger(), "[Driver] Control paused (%s); resumes when the robot is ready",
+                exception.what());
+            ready_.store(false);
+        } else {
+            SetError(exception.what());
+        }
     }
     controlActive_.store(false);
-    enableRequested_.store(false);
+    if (!pausedByUserStop) {
+        enableRequested_.store(false);
+    }
 }
 
 franka::Torques FrankaDriver::ComputeTorqueCommand(const franka::RobotState& state, franka::Duration period)
@@ -275,6 +292,7 @@ FrankaDriver::FeedbackSnapshot FrankaDriver::CaptureFeedback(
     snapshot.connected = true;
     snapshot.controlActive = controlActive;
     snapshot.hasError = static_cast<bool>(state.current_errors) || hasError_.load();
+    snapshot.enablePending = enableRequested_.load();
     snapshot.ready = !snapshot.hasError
         && (state.robot_mode == franka::RobotMode::kIdle || state.robot_mode == franka::RobotMode::kMove);
     snapshot.robotMode = static_cast<uint8_t>(state.robot_mode);
@@ -298,6 +316,7 @@ void FrankaDriver::PublishFeedback()
     message.ready = snapshot.ready;
     message.control_active = snapshot.controlActive;
     message.has_error = snapshot.hasError;
+    message.enable_pending = snapshot.enablePending;
     message.robot_mode = snapshot.robotMode;
     message.control_command_success_rate = snapshot.successRate;
     {

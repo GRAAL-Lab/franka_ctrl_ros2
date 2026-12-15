@@ -268,6 +268,143 @@ Park/unpark move to configured joint postures. Check these postures and the
 configured obstacle planes against the installed workspace and tool.
 The software `stop` command is separate from the physical emergency-stop system.
 
+## Testing the control chain
+
+Start with simulation before testing hardware. The commands below use the
+default `/fer` namespace. A service response reports whether a request was
+accepted, not whether the motion completed; check controller state and feedback.
+
+### Simulation smoke test
+
+In each terminal, source ROS and the workspace. The following example isolates
+the test from other ROS systems on the network; choose an unused domain ID:
+
+```bash
+cd ~/franka_ws
+source /opt/ros/foxy/setup.bash  # Use jazzy instead on Ubuntu 24.04.
+source install/setup.bash
+export ROS_DOMAIN_ID=213
+export ROS_LOCALHOST_ONLY=1
+```
+
+1. Start the stack in one terminal. Add `rviz:=true` for the arm view.
+
+  ```bash
+  ros2 launch fer_bringup fer.launch.py
+  ```
+
+2. In separate terminals, monitor feedback and controller state:
+
+  ```bash
+  ros2 topic echo /fer/state/state_data --qos-reliability best_effort
+  ```
+
+  ```bash
+  ros2 topic echo /fer/ctrl/ctrl_data
+  ```
+
+  Feedback should update continuously with seven joint positions,
+  `connected: true`, `ready: true`, `has_error: false`, and initially
+  `control_active: false`. The controller should report `ctrl_state: disabled`.
+
+3. In another terminal, enable control and wait for `ctrl_state: idle` and
+  `control_active: true`:
+
+  ```bash
+  ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand \
+    "{command_type: enable}"
+  ```
+
+4. Record the first joint position, then command a relative move of 0.08 rad:
+
+  ```bash
+  ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand \
+    "{command_type: move_joint_i_pos, joint_index: 0, joint_setpoint: [0.08], move_type: relative}"
+  ```
+
+  The controller should enter `move_joints_pos`, then return to `idle`, and
+  the first measured joint position should increase by approximately 0.08 rad.
+  Check `status` if the move times out or does not reach its target.
+
+5. Optionally, record `tool_pose.position.z`, then move 1 cm along base-frame Z:
+
+  ```bash
+  ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand \
+    "{command_type: move_cartesian, move_type: relative, frame_type: 1, target_position: [0.0, 0.0, 0.01]}"
+  ```
+
+  The controller should enter `move_cartesian`, then return to `idle`, with
+  the measured tool Z position approximately 0.01 m higher.
+
+6. Stop any active motion, then disable control:
+
+  ```bash
+  ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand "{command_type: stop}"
+  ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand "{command_type: disable}"
+  ```
+
+  Confirm `ctrl_state: disabled` and `control_active: false` before stopping
+  the launch with Ctrl-C.
+
+The existing automated integration test covers joint and Cartesian motion,
+feedback, state transitions and the TCP bridge. Stop the manual simulation
+first, or run the test in a different unused domain:
+
+```bash
+ROS_DOMAIN_ID=213 ROS_LOCALHOST_ONLY=1 \
+  python3 src/franka_ctrl_ros2/tests/test_simulation.py SimulationTest.test_complete_launch_and_tcp
+```
+
+### Real-robot smoke test
+
+Only a trained operator should perform this test, following the robot's safety
+procedures. Confirm the emergency stop is accessible and working, the workspace
+and entire intended arm path are clear, and the configured tool, payload,
+obstacle planes, joint limits and gains are appropriate for the installation.
+The configured planes protect the TCP only; they do not provide full-arm
+collision checking. The software `stop` and `disable` commands are not
+emergency stops.
+
+1. Build with hardware support and verify the host's network, libfranka/firmware
+  compatibility and real-time setup as described in Dependencies and build.
+  The driver enforces real-time operation by default. In Franka Desk, activate
+  FCI and unlock the brakes. Make sure no other controller is commanding the
+  robot. Source ROS and the installed workspace in every terminal; use a ROS
+  domain shared only by the intended operator and robot nodes.
+
+2. Start the hardware backend, replacing the IP address with the robot's actual
+  address. Omit `with_gripper:=false` only if a Franka hand is connected.
+
+  ```bash
+  ros2 launch fer_bringup fer.launch.py isSim:=false robot_ip:=YOUR_ROBOT_IP with_gripper:=false
+  ```
+
+3. Monitor `/fer/state/state_data` and `/fer/ctrl/ctrl_data` using the commands
+  above. Before enabling, verify live joint and tool feedback is plausible,
+  `connected: true`, `ready: true`, `has_error: false`,
+  `control_active: false`, and `ctrl_state: disabled`. Do not proceed if
+  feedback is stale or reports an error.
+
+4. With the operator ready to use the physical emergency stop, send `enable`
+  as in the simulation test. Wait for `ctrl_state: idle` and
+  `control_active: true`; verify the arm is stable before commanding motion.
+
+5. Select a joint and small relative motion that are safe for the actual pose
+  and full arm path. For example, only if joint 0 can safely move +0.08 rad,
+  use the joint command from the simulation test. Watch the robot and measured
+  position throughout; confirm the target is reached and the state returns to
+  `idle`. A different pose may require a different joint or direction.
+
+6. Send `stop` if needed and `disable` when finished. Confirm the arm has
+  stopped, `ctrl_state: disabled`, and `control_active: false` before exiting
+  the launch. Disable ends torque control but does not apply brakes or turn off
+  power; follow the site's shutdown procedure in Franka Desk.
+
+If the driver faults or feedback is lost, stop the test and resolve the cause
+before proceeding. `recover` requests error recovery only after control has
+stopped; connection failures require restarting the driver. Recovery never
+automatically resumes motion.
+
 ## Optional TCP bridge
 
 ```bash

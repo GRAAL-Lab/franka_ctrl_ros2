@@ -219,7 +219,7 @@ CommandResult TaskPriorityController::ExecuteCommand(const CommandRequest& reque
     }
     if (!isInterruptCommand && commandName != "enable"
         && (!robotInfo_->feedback.controlActive || robotInfo_->feedback.hasError)) {
-        return { false, "Enable the controller before moving" };
+        return { false, "Control is not active; enable it or press the enabling device before moving" };
     }
 
     if (isInterruptCommand && controllerFsm_.GetNextStateName() != GetState()) {
@@ -278,7 +278,20 @@ ControlOutput TaskPriorityController::Run(double currentTime)
         controllerFsm_.ExecuteState();
         return output;
     }
-    if (!HasFreshFeedback(currentTime)) {
+    const bool feedbackFresh = HasFreshFeedback(currentTime);
+    const double feedbackAge = currentTime - robotInfo_->lastFeedbackTime;
+    // A user stop pauses the driver, and libfranka's session abort briefly interrupts feedback.
+    const bool driverPaused = IsEnabled() && GetState() != ID::states::enabling
+        && robotInfo_->feedback.enablePending && !robotInfo_->feedback.hasError
+        && (feedbackFresh ? !robotInfo_->feedback.controlActive : feedbackAge <= configuration_->disableTimeout);
+    if (driverPaused) {
+        const std::string state = GetState();
+        if (state != ID::states::idle && state != ID::states::parked) {
+            ChangeState(ID::states::idle, "Enabling device released; motion cancelled, control resumes when pressed");
+        }
+        return output;
+    }
+    if (!feedbackFresh) {
         if (IsEnabled()) {
             ChangeState(ID::states::disabling, "Feedback timeout; waiting for driver control to stop");
         }

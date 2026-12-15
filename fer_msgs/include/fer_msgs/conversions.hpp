@@ -32,6 +32,8 @@ inline geometry_msgs::msg::Pose PoseToMessage(const Eigen::TransformationMatrix&
     message.position.y = frame.TranslationVector().y();
     message.position.z = frame.TranslationVector().z();
     Eigen::Quaterniond orientation = frame.RotationMatrix().ToQuaternion();
+    // Hardware poses can be slightly non-orthonormal (libfranka's truncated F_T_EE).
+    orientation.normalize();
     message.orientation.x = orientation.x();
     message.orientation.y = orientation.y();
     message.orientation.z = orientation.z();

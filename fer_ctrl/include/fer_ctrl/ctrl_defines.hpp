@@ -68,6 +68,7 @@ struct RobotFeedback {
     bool ready = false;
     bool controlActive = false;
     bool hasError = false;
+    bool enablePending = false;
 };
 
 /** @brief Plane n.dot(position) + offset = 0 in the base frame; positive distance is the safe side. */

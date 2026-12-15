@@ -59,6 +59,7 @@ private:
         bool controlActive = false;
         bool ready = false;
         bool hasError = false;
+        bool enablePending = false;
         uint8_t robotMode = 0;
     };
 

@@ -55,7 +55,9 @@ fsm::retval MoveJointsPos::Execute()
         return ChangeState(completionState_, "Joint goal reached");
     }
     if (robotInfo->currentTime - robotInfo->stateEntryTime > configuration->moveTimeout) {
-        return ChangeState(ID::states::idle, "Joint move timed out");
+        return ChangeState(ID::states::idle,
+            "Joint move timed out (max error " + std::to_string(robotInfo->jointError) + " rad, max speed "
+                + std::to_string(robotInfo->feedback.jointVelocity.cwiseAbs().maxCoeff()) + " rad/s)");
     }
     return fsm::ok;
 }

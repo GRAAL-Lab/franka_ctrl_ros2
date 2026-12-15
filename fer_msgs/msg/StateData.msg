@@ -14,6 +14,8 @@ bool connected
 bool ready
 bool control_active
 bool has_error
+# True while the driver holds an enable request, including while paused by the enabling device.
+bool enable_pending
 uint8 robot_mode
 float64 control_command_success_rate
 string error

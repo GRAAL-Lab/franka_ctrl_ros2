@@ -5,8 +5,8 @@ namespace commands {
 
 fsm::retval Enable::Execute()
 {
-    if (!robotInfo->feedback.ready || robotInfo->feedback.hasError) {
-        robotInfo->status = "Robot is not ready; resolve the error and recover first";
+    if (robotInfo->feedback.hasError) {
+        robotInfo->status = "Robot reports an error; resolve it and recover first";
         return fsm::fail;
     }
     if (fsm_->GetCurrentStateName() == ID::states::idle && robotInfo->feedback.controlActive) {
