@@ -58,7 +58,7 @@ callback.
 
 ## Verification without hardware
 
-From the workspace root, with ROS Jazzy sourced:
+From the workspace root, with the ROS underlay sourced, run:
 
 ```bash
 colcon build --symlink-install --cmake-args \
@@ -69,6 +69,8 @@ source install/local_setup.bash
 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST python3 src/franka_ctrl_ros2/tests/test_simulation.py
 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST python3 src/franka_ctrl_ros2/tests/test_udp_bridge.py
 ```
+
+For ROS 2 Foxy, use `ROS_LOCALHOST_ONLY=1` for the two Python integration tests.
 
 From the repository root, `doxygen Doxyfile` generates the header reference in
 `docs/api/html`. Documentation generation reads headers without building or

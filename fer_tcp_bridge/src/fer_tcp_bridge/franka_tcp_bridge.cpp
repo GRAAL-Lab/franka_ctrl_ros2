@@ -10,8 +10,6 @@
 
 using boost::asio::ip::tcp;
 using boost::asio::ip::udp;
-using std::placeholders::_1;
-
 namespace fer {
 namespace {
 
@@ -67,11 +65,14 @@ void FrankaTCPBridge::InitializeROSInterfaces()
     udpSocket_.non_blocking(true);
 
     stateDataSub_ = create_subscription<fer_msgs::msg::StateData>(topicnames::state_data,
-        rclcpp::SensorDataQoS().keep_last(1), std::bind(&FrankaTCPBridge::HandleStateData, this, _1));
+        rclcpp::SensorDataQoS().keep_last(1),
+        [this](fer_msgs::msg::StateData::ConstSharedPtr message) { HandleStateData(*message); });
     controlDataSub_ = create_subscription<fer_msgs::msg::ControlData>(topicnames::ctrl_data,
-        rclcpp::QoS(1).reliable(), std::bind(&FrankaTCPBridge::HandleControlData, this, _1));
+        rclcpp::QoS(1).reliable(),
+        [this](fer_msgs::msg::ControlData::ConstSharedPtr message) { HandleControlData(*message); });
     gripperStateSub_ = create_subscription<fer_msgs::msg::GripperState>(topicnames::gripper_state,
-        rclcpp::QoS(1).reliable(), std::bind(&FrankaTCPBridge::HandleGripperState, this, _1));
+        rclcpp::QoS(1).reliable(),
+        [this](fer_msgs::msg::GripperState::ConstSharedPtr message) { HandleGripperState(*message); });
     commandsTimer_ = create_wall_timer(std::chrono::milliseconds(10),
         std::bind(&FrankaTCPBridge::CommandLoop, this));
     udpTimer_ = create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(

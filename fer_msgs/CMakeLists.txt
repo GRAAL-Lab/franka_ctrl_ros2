@@ -14,7 +14,13 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/DynamicControlData.msg" "msg/TPIKPriorityLevel.msg" "msg/TPIKAction.msg"
   "msg/TaskStatus.msg" "srv/ControlCommand.srv" "srv/DriverCommand.srv"
   DEPENDENCIES std_msgs sensor_msgs geometry_msgs)
-install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
-ament_export_include_directories(include/${PROJECT_NAME})
+# Install the handwritten headers alongside the generated headers. Foxy's
+# rosidl targets export include/ and Jazzy's export include/fer_msgs/.
+set(msg_include_dir include/${PROJECT_NAME})
+if("$ENV{ROS_DISTRO}" STREQUAL "foxy")
+  set(msg_include_dir include)
+endif()
+install(DIRECTORY include/ DESTINATION ${msg_include_dir})
+ament_export_include_directories(${msg_include_dir})
 ament_export_dependencies(rosidl_default_runtime fer_model)
 ament_package()

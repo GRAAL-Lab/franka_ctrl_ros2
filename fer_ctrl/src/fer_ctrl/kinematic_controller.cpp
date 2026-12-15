@@ -32,7 +32,8 @@ KinematicController::KinematicController()
 void KinematicController::InitializeROSInterfaces()
 {
     stateDataSub_ = create_subscription<fer_msgs::msg::StateData>(topicnames::state_data,
-        rclcpp::SensorDataQoS().keep_last(1), std::bind(&KinematicController::HandleStateData, this, _1));
+        rclcpp::SensorDataQoS().keep_last(1),
+        [this](fer_msgs::msg::StateData::ConstSharedPtr message) { HandleStateData(*message); });
     controlDataPub_
         = create_publisher<fer_msgs::msg::ControlData>(topicnames::ctrl_data, rclcpp::QoS(1).reliable());
     taskStatusPub_ = create_publisher<fer_msgs::msg::TaskStatus>(topicnames::task_status, 1);
@@ -40,8 +41,8 @@ void KinematicController::InitializeROSInterfaces()
     for (const auto& task : controller_->GetTasksMap()) {
         taskPublishers_[task.first] = create_publisher<fer_msgs::msg::TaskStatus>("tasks/" + task.first, 1);
     }
-    driverClient_ = create_client<fer_msgs::srv::DriverCommand>(topicnames::driver_command);
-    gripperClient_ = create_client<fer_msgs::srv::DriverCommand>(topicnames::gripper_command);
+    driverClient_ = CreateServiceClient<fer_msgs::srv::DriverCommand>(*this, topicnames::driver_command);
+    gripperClient_ = CreateServiceClient<fer_msgs::srv::DriverCommand>(*this, topicnames::gripper_command);
     commandService_ = create_service<fer_msgs::srv::ControlCommand>(
         topicnames::control_command, std::bind(&KinematicController::HandleControlCommand, this, _1, _2));
     tfPublisher_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);

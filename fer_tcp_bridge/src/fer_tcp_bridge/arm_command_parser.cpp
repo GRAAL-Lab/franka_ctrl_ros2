@@ -20,7 +20,7 @@ constexpr double COMMAND_RESPONSE_TIMEOUT = 5.0; // Seconds on the owning node's
 ArmCommandParser::ArmCommandParser(rclcpp::Node* node)
     : node_(node)
 {
-    controlCommandClient_ = node_->create_client<fer_msgs::srv::ControlCommand>(topicnames::control_command);
+    controlCommandClient_ = CreateServiceClient<fer_msgs::srv::ControlCommand>(*node_, topicnames::control_command);
 }
 
 bool ArmCommandParser::ParseCommand(

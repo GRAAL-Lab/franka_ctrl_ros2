@@ -5,6 +5,7 @@
 
 #include "fer_tcp_bridge/armprotocol.h"
 #include "fer_msgs/srv/control_command.hpp"
+#include "fer_msgs/service_client.hpp"
 #include <rclcpp/rclcpp.hpp>
 
 namespace fer {
@@ -47,7 +48,7 @@ public:
     void CheckResponses();
 
 private:
-    using CommandClient = rclcpp::Client<fer_msgs::srv::ControlCommand>;
+    using CommandClient = ServiceClient<fer_msgs::srv::ControlCommand>;
     /** @brief Outstanding service future with its send time in node-clock seconds. */
     struct PendingCommand {
         CommandClient::FutureAndRequestId future;

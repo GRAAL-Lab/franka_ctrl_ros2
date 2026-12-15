@@ -1,5 +1,6 @@
 #include "fer_tcp_bridge/arm_command_parser.hpp"
 #include <gtest/gtest.h>
+#include <chrono>
 #include <cstring>
 #include <limits>
 
@@ -91,6 +92,40 @@ TEST(ArmCommandParserTest, RejectsMalformedAndUnsupportedCommands)
         = { 0, ArmProtocol::JOINT_MOVE_VEL, sizeof(ArmProtocol::JointMoveVel) - ArmProtocol::HEADER_SIZE };
     message.jointMoveVel.velocity = std::numeric_limits<double>::quiet_NaN();
     EXPECT_FALSE(fer::ArmCommandParser::ParseCommand(message, request));
+}
+
+TEST(ServiceClientTest, DiscardsLateReplyAndKeepsTheSameClient)
+{
+    using Command = fer_msgs::srv::ControlCommand;
+    constexpr auto timeout = std::chrono::seconds(5);
+    auto context = std::make_shared<rclcpp::Context>();
+    context->init(0, nullptr);
+    auto node = std::make_shared<rclcpp::Node>(
+        "fer_service_client_test", rclcpp::NodeOptions().context(context));
+    auto server = node->create_service<Command>("echo_command",
+        [](Command::Request::SharedPtr request, Command::Response::SharedPtr response) {
+            response->res = request->command_type;
+        });
+    auto client = fer::CreateServiceClient<Command>(*node, "echo_command");
+    ASSERT_TRUE(client->wait_for_service(timeout));
+
+    // Drop the motion request before spinning the executor. Its reply must
+    // leave the pending stop request alone when both replies are delivered.
+    auto motion = std::make_shared<Command::Request>();
+    motion->command_type = "move_joints_vel";
+    auto expired = client->async_send_request(motion);
+    EXPECT_TRUE(client->remove_pending_request(expired));
+    EXPECT_FALSE(client->remove_pending_request(expired));
+
+    auto stop = std::make_shared<Command::Request>();
+    stop->command_type = "stop";
+    auto response = client->async_send_request(stop).share();
+    rclcpp::ExecutorOptions options;
+    options.context = context;
+    rclcpp::executors::SingleThreadedExecutor executor(options);
+    executor.add_node(node);
+    ASSERT_EQ(executor.spin_until_future_complete(response, timeout), rclcpp::FutureReturnCode::SUCCESS);
+    EXPECT_EQ(response.get()->res, "stop");
 }
 
 }

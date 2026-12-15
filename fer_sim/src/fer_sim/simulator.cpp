@@ -74,7 +74,8 @@ void Simulator::LoadConfiguration()
 void Simulator::InitializeROSInterfaces()
 {
     dynamicControlSub_ = create_subscription<fer_msgs::msg::DynamicControlData>(topicnames::dynamic_control,
-        rclcpp::QoS(1).reliable(), std::bind(&Simulator::HandleDynamicControl, this, _1));
+        rclcpp::QoS(1).reliable(),
+        [this](fer_msgs::msg::DynamicControlData::ConstSharedPtr message) { HandleDynamicControl(*message); });
     stateDataPub_ = create_publisher<fer_msgs::msg::StateData>(
         topicnames::state_data, rclcpp::SensorDataQoS().keep_last(1));
     jointStatePub_ = create_publisher<sensor_msgs::msg::JointState>(
@@ -84,7 +85,12 @@ void Simulator::InitializeROSInterfaces()
         topicnames::driver_command, std::bind(&Simulator::HandleDriverCommand, this, _1, _2));
     gripperCommandService_ = create_service<fer_msgs::srv::DriverCommand>(
         topicnames::gripper_command, std::bind(&Simulator::HandleGripperCommand, this, _1, _2));
+#ifdef FER_LEGACY_CLOCK_QOS
+    // Foxy's clock subscriber requests reliable delivery.
+    clockPub_ = create_publisher<rosgraph_msgs::msg::Clock>("/clock", rclcpp::QoS(1).reliable());
+#else
     clockPub_ = create_publisher<rosgraph_msgs::msg::Clock>("/clock", rclcpp::ClockQoS());
+#endif
     // The wall timer drives /clock. The time scale changes the wall period only.
     const double wallPeriod = 1.0 / (loopRate_ * simTimeScale_);
     if (!std::isfinite(wallPeriod) || wallPeriod < 1e-9) {

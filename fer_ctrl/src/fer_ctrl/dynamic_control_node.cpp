@@ -6,8 +6,6 @@
 #include <chrono>
 #include <rclcpp/create_timer.hpp>
 
-using std::placeholders::_1;
-
 namespace fer {
 
 DynamicControlNode::DynamicControlNode()
@@ -23,9 +21,11 @@ DynamicControlNode::DynamicControlNode()
     referenceGenerator_->Reset(jointPosition_);
 
     stateDataSub_ = create_subscription<fer_msgs::msg::StateData>(topicnames::state_data,
-        rclcpp::SensorDataQoS().keep_last(1), std::bind(&DynamicControlNode::HandleStateData, this, _1));
+        rclcpp::SensorDataQoS().keep_last(1),
+        [this](fer_msgs::msg::StateData::ConstSharedPtr message) { HandleStateData(*message); });
     controlDataSub_ = create_subscription<fer_msgs::msg::ControlData>(topicnames::ctrl_data,
-        rclcpp::QoS(1).reliable(), std::bind(&DynamicControlNode::HandleControlData, this, _1));
+        rclcpp::QoS(1).reliable(),
+        [this](fer_msgs::msg::ControlData::ConstSharedPtr message) { HandleControlData(*message); });
     dynamicControlPub_ = create_publisher<fer_msgs::msg::DynamicControlData>(
         topicnames::dynamic_control, rclcpp::QoS(1).reliable());
     lastRunTime_ = now().seconds();

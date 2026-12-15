@@ -99,10 +99,12 @@ void RobotVisualizer::InitializeROSInterfaces()
     visualizationPub_
         = create_publisher<visualization_msgs::msg::MarkerArray>("visualization/joint_markers", 1);
     stateDataSub_ = create_subscription<fer_msgs::msg::StateData>(topicnames::state_data,
-        rclcpp::SensorDataQoS().keep_last(1), std::bind(&RobotVisualizer::HandleStateData, this, _1));
+        rclcpp::SensorDataQoS().keep_last(1),
+        [this](fer_msgs::msg::StateData::ConstSharedPtr message) { HandleStateData(*message); });
     controlDataSub_ = create_subscription<fer_msgs::msg::ControlData>(topicnames::ctrl_data,
-        rclcpp::QoS(1).reliable(), std::bind(&RobotVisualizer::HandleControlData, this, _1));
-    controlCommandClient_ = create_client<fer_msgs::srv::ControlCommand>(topicnames::control_command);
+        rclcpp::QoS(1).reliable(),
+        [this](fer_msgs::msg::ControlData::ConstSharedPtr message) { HandleControlData(*message); });
+    controlCommandClient_ = CreateServiceClient<fer_msgs::srv::ControlCommand>(*this, topicnames::control_command);
     interactiveMarkerServer_
         = std::make_unique<interactive_markers::InteractiveMarkerServer>(
             "tool_control", this, rclcpp::QoS(100).reliable(), rclcpp::QoS(100).reliable());

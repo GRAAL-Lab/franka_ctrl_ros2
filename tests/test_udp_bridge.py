@@ -142,8 +142,20 @@ class UdpBridgeTest(unittest.TestCase):
 
     def arm(self):
         self.statuses.clear()
-        self.tcp_command(19)
-        self.until(lambda: any(state == 1 for _, state, _ in self.statuses))
+        next_request = 0.0
+
+        def armed():
+            nonlocal next_request
+            if any(state == 1 for _, state, _ in self.statuses):
+                return True
+            # DDS discovery can complete before the bridge has received its first feedback.
+            now = time.monotonic()
+            if now >= next_request:
+                self.tcp_command(19)
+                next_request = now + 0.1
+            return False
+
+        self.until(armed)
         token, _, port = next(status for status in self.statuses if status[1] == 1)
         self.assertNotEqual(token, 0)
         self.assertEqual(port, self.udp_port)

@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
     echo "Usage: $0 [--sim-only]"
-    echo "Install dependencies on Ubuntu 24.04 for the ROS 2 Jazzy workspace."
+    echo "Install dependencies on Ubuntu 20.04 (ROS 2 Foxy) or Ubuntu 24.04 (ROS 2 Jazzy)."
     echo "  --sim-only  Skip libfranka."
 }
 
@@ -18,10 +18,14 @@ if (( $# != 0 )); then
 fi
 
 source /etc/os-release
-if [[ "${ID:-}" != ubuntu || "${VERSION_ID:-}" != 24.04 ]]; then
-    echo "This installer requires Ubuntu 24.04 (ROS 2 Jazzy)." >&2
-    exit 1
-fi
+case "${ID:-}:${VERSION_ID:-}" in
+    ubuntu:20.04) ros_distro=foxy ;;
+    ubuntu:24.04) ros_distro=jazzy ;;
+    *)
+        echo "This installer supports Ubuntu 20.04 (Foxy) and 24.04 (Jazzy)." >&2
+        exit 1
+        ;;
+esac
 if (( EUID == 0 )); then
     echo "Run this script as your regular user. It calls sudo when needed." >&2
     exit 1
@@ -36,7 +40,7 @@ sudo apt-get update
 sudo apt-get install -y ca-certificates curl software-properties-common
 sudo add-apt-repository --yes --no-update universe
 
-if ! apt-cache show ros-jazzy-ros-base >/dev/null 2>&1; then
+if ! apt-cache show "ros-${ros_distro}-ros-base" >/dev/null 2>&1; then
     ros_apt_releases=https://github.com/ros-infrastructure/ros-apt-source/releases
     release_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$ros_apt_releases/latest")
     release_version=${release_url##*/}
@@ -47,21 +51,41 @@ fi
 
 sudo apt-get update
 sudo apt-get install -y build-essential cmake git lsb-release pkg-config \
-    python3-colcon-common-extensions python3-rosdep ros-jazzy-ros-base
+    python3-colcon-common-extensions python3-rosdep "ros-${ros_distro}-ros-base"
 
 echo "Installing dependencies from the ROS package manifests"
 if [[ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]]; then
     sudo rosdep init
 fi
-rosdep update --rosdistro jazzy
+rosdep_flags=(--rosdistro "$ros_distro")
+if [[ "$ros_distro" == foxy ]]; then
+    rosdep_flags+=(--include-eol-distros)
+fi
+rosdep update "${rosdep_flags[@]}"
 # These dependencies are installed from source below.
-rosdep install --from-paths "$repo_dir" --ignore-src --rosdistro jazzy -y \
+rosdep install --from-paths "$repo_dir" --ignore-src --rosdistro "$ros_distro" -y \
     --skip-keys 'libfranka rml fsm ctrl_toolbox tpik ikcl'
 
-echo "Installing GRAAL libraries with the upstream HTTPS installer"
-git clone --depth 1 --branch main https://github.com/GRAAL-Lab/graal_utils.git \
-    "$work_dir/graal_utils"
-bash -e "$work_dir/graal_utils/scripts/install_update_graal_libs_https.sh"
+if [[ "$ros_distro" == foxy ]]; then
+    echo "Building the GRAAL libraries used by FER on Ubuntu 20.04"
+    sudo apt-get install -y libeigen3-dev libconfig++-dev libgeographic-dev
+    for lib in rml fsm ctrl_toolbox tpik ikcl; do
+        git clone --depth 1 "https://github.com/GRAAL-Lab/$lib.git" "$work_dir/$lib"
+        if [[ "$lib" == ctrl_toolbox ]]; then
+            # Focal's GeographicLib 1.x is packaged as libGeographic.so.
+            sed -i 's/^target_link_libraries(ctrl_toolbox rml GeographicLib)$/target_link_libraries(ctrl_toolbox rml Geographic)/' \
+                "$work_dir/$lib/CMakeLists.txt"
+        fi
+        cmake -S "$work_dir/$lib" -B "$work_dir/$lib-build" -DCMAKE_INSTALL_PREFIX=/usr/local
+        cmake --build "$work_dir/$lib-build" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
+        sudo cmake --install "$work_dir/$lib-build"
+    done
+else
+    echo "Installing GRAAL libraries with the upstream HTTPS installer"
+    git clone --depth 1 --branch main https://github.com/GRAAL-Lab/graal_utils.git \
+        "$work_dir/graal_utils"
+    bash -e "$work_dir/graal_utils/scripts/install_update_graal_libs_https.sh"
+fi
 
 if "$install_franka"; then
     franka_version=0.9.2
@@ -79,4 +103,4 @@ if "$install_franka"; then
 fi
 
 sudo ldconfig
-echo "Dependencies installed. Source /opt/ros/jazzy/setup.bash before building."
+echo "Dependencies installed. Source /opt/ros/$ros_distro/setup.bash before building."

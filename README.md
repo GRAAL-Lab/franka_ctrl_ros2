@@ -1,6 +1,6 @@
 # Franka Emika Robot control (FER)
 
-ROS2 Jazzy / C++17 control stack for the seven-joint Franka Emika Panda, with a
+ROS 2 / C++17 control stack for the seven-joint Franka Emika Panda, with a
 task-priority kinematic controller, a joint dynamic controller, a direct libfranka
 driver, and a simulator.
 
@@ -66,18 +66,20 @@ equations, ROS interfaces, and realtime boundary.
 
 ## Dependencies and build
 
-On Ubuntu 24.04, run the dependency installer from this repository root as your
-regular user. It uses `sudo` to install system packages and libraries.
+Run the dependency installer from this repository root as your regular user.
+It uses `sudo` to install system packages and libraries. It selects ROS 2 Foxy
+on Ubuntu 20.04 and ROS 2 Jazzy on Ubuntu 24.04. Foxy reached end of life in May
+2023. [ROS platform support](https://reps.openrobotics.org/rep-2000/#foxy-fitzroy-may-2020-may-2023)
 
 ```bash
 ./scripts/install_dependencies.sh
 ```
 
-The script installs ROS 2 Jazzy, colcon, and the dependencies declared in the ROS
-package manifests. It runs the [GRAAL HTTPS installer](https://github.com/GRAAL-Lab/graal_utils/blob/main/scripts/install_update_graal_libs_https.sh),
-which installs or updates `rml`, `fsm`, `ctrl_toolbox`, `tpik`, `ikcl`, and the other
-GRAAL libraries using checkouts under `~/graal_ws`. It also builds and installs
-libfranka 0.9.2 under `/usr/local`.
+The script installs ROS 2, colcon, and the dependencies declared in the ROS
+package manifests. On Ubuntu 20.04 it builds the five GRAAL libraries used by FER
+and links `ctrl_toolbox` against Focal's GeographicLib. On Ubuntu 24.04 it runs
+the upstream installer, which uses checkouts under `~/graal_ws`. Both versions
+build libfranka 0.9.2 under `/usr/local`. [GRAAL HTTPS installer](https://github.com/GRAAL-Lab/graal_utils/blob/main/scripts/install_update_graal_libs_https.sh)
 
 For hardware, use a libfranka release compatible with the Panda firmware. This
 driver's build was verified with
@@ -95,7 +97,21 @@ is current Linux kernel and scheduling guidance, independent of the driver API
 version. Use it for host configuration; use the release-pinned references above
 for libfranka API details.
 
-Run from this repository root:
+On Ubuntu 20.04, run from the root of `franka_ctrl_ros2` in a clean Foxy shell:
+
+```bash
+source /opt/ros/foxy/setup.bash
+colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFER_BUILD_HARDWARE=ON
+source install/setup.bash
+```
+
+When building from a workspace that also contains the student lesson, pass
+`--base-paths src/franka_ctrl_ros2` to build the FER packages on the robot workstation.
+The bridge uses the same TCP session and UDP reference protocol on both ROS 2
+releases. The student laptop can keep its Jazzy workspace and connect to the
+Foxy workstation over those sockets.
+
+On Ubuntu 24.04, run from this repository root:
 
 ```bash
 source /opt/ros/jazzy/setup.bash
@@ -107,11 +123,12 @@ If you manage libfranka separately, run the installer with `--sim-only`. For a
 custom libfranka installation, append
 `-DFranka_DIR=/path/to/lib/cmake/Franka` to the CMake arguments.
 
-To build for simulation without libfranka:
+To build for simulation without libfranka, use `--sim-only` during dependency
+installation and select the ROS underlay for your Ubuntu release:
 
 ```bash
 ./scripts/install_dependencies.sh --sim-only
-source /opt/ros/jazzy/setup.bash
+source /opt/ros/foxy/setup.bash  # Use /opt/ros/jazzy/setup.bash on Ubuntu 24.04.
 colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFER_BUILD_HARDWARE=OFF
 source install/setup.bash
 ```
@@ -402,6 +419,8 @@ colcon test-result --verbose
 ROS_DOMAIN_ID=171 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST python3 tests/test_simulation.py
 ROS_DOMAIN_ID=172 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST python3 tests/test_udp_bridge.py
 ```
+
+On Foxy, use `ROS_LOCALHOST_ONLY=1` for the two Python integration tests.
 
 Tests exercise task gains, enable flags, conflicting priorities, plane avoidance,
 kinematics, state transitions, dynamic control laws, torque/rate limits, reference

@@ -10,8 +10,13 @@
 #include "fer_msgs/msg/tpik_action.hpp"
 #include "fer_msgs/srv/control_command.hpp"
 #include "fer_msgs/srv/driver_command.hpp"
+#include "fer_msgs/service_client.hpp"
 #include <rclcpp/rclcpp.hpp>
+#if __has_include(<tf2_ros/transform_broadcaster.hpp>)
 #include <tf2_ros/transform_broadcaster.hpp>
+#else
+#include <tf2_ros/transform_broadcaster.h>
+#endif
 
 namespace fer {
 
@@ -22,7 +27,7 @@ public:
     KinematicController();
 
 private:
-    using DriverClient = rclcpp::Client<fer_msgs::srv::DriverCommand>;
+    using DriverClient = ServiceClient<fer_msgs::srv::DriverCommand>;
 
     /** @brief Outstanding asynchronous driver request, timed in seconds on the node clock. */
     struct PendingDriverRequest {

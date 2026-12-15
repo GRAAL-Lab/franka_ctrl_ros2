@@ -48,7 +48,8 @@ void FrankaDriver::LoadConfiguration()
 void FrankaDriver::InitializeROSInterfaces()
 {
     dynamicControlSub_ = create_subscription<fer_msgs::msg::DynamicControlData>(topicnames::dynamic_control,
-        rclcpp::QoS(1).reliable(), std::bind(&FrankaDriver::HandleDynamicControl, this, _1));
+        rclcpp::QoS(1).reliable(),
+        [this](fer_msgs::msg::DynamicControlData::ConstSharedPtr message) { HandleDynamicControl(*message); });
     stateDataPub_ = create_publisher<fer_msgs::msg::StateData>(
         topicnames::state_data, rclcpp::SensorDataQoS().keep_last(1));
     jointStatePub_ = create_publisher<sensor_msgs::msg::JointState>(

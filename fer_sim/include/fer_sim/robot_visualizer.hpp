@@ -7,9 +7,14 @@
 #include "fer_msgs/msg/state_data.hpp"
 #include "fer_msgs/msg/control_data.hpp"
 #include "fer_msgs/srv/control_command.hpp"
+#include "fer_msgs/service_client.hpp"
 #include <interactive_markers/interactive_marker_server.hpp>
 #include <rclcpp/rclcpp.hpp>
+#if __has_include(<tf2_ros/transform_broadcaster.hpp>)
 #include <tf2_ros/transform_broadcaster.hpp>
+#else
+#include <tf2_ros/transform_broadcaster.h>
+#endif
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <optional>
 
@@ -25,7 +30,7 @@ public:
     RobotVisualizer();
 
 private:
-    using CommandClient = rclcpp::Client<fer_msgs::srv::ControlCommand>;
+    using CommandClient = ServiceClient<fer_msgs::srv::ControlCommand>;
 
     /** @brief Read frame/rate parameters and build obstacle plane markers from kcl_fer.conf. */
     void LoadConfiguration();

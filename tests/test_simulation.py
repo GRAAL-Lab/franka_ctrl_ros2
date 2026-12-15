@@ -597,8 +597,9 @@ class SimulationTest(unittest.TestCase):
 
     def test_interactive_tool_control_and_goal_tf(self):
         self.start_control_stack()
+        # Match the visualization rate to the display cadence for this drag test.
         self.start(['ros2', 'run', 'fer_sim', 'visualizer_node', '--ros-args',
-                    '-r', f'__ns:={self.namespace}', '-p', 'isSim:=true'])
+                    '-r', f'__ns:={self.namespace}', '-p', 'isSim:=true', '-p', 'loop_rate:=20.0'])
         self.until(lambda: self.markers is not None
                    and all(f'panda_joint{joint}' in self.transforms for joint in range(1, 8))
                    and self.tf_buffer.can_transform('panda_link0', 'panda_joint7', rclpy.time.Time()))
@@ -634,6 +635,9 @@ class SimulationTest(unittest.TestCase):
 
         publisher = self.node.create_publisher(InteractiveMarkerFeedback, 'tool_control/feedback', 10)
         self.until(lambda: publisher.get_subscription_count() > 0)
+        # The marker server measures its initial client handoff timeout from ROS time zero.
+        self.until(lambda: self.state.header.stamp.sec >= 1
+                   and self.transforms['panda_joint7'].header.stamp.sec >= 1)
         feedback = InteractiveMarkerFeedback()
         feedback.header.frame_id = 'panda_link0'
         feedback.client_id = 'integration_test'
