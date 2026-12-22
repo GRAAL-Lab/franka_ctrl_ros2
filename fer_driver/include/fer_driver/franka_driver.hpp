@@ -76,7 +76,7 @@ private:
      * permit it.
      */
     void RunRobotThread();
-    /** @brief Start libfranka torque control and translate exit conditions into persistent driver errors. */
+    /** @brief Run one torque session. A user stop ends the session without latching a driver fault. */
     void RunControlLoop();
     /**
      * @brief Compute one libfranka torque command or a controlled stop.
@@ -114,6 +114,7 @@ private:
 
     std::atomic<bool> running_ { true };
     std::atomic<bool> enableRequested_ { false };
+    std::atomic<double> enableRequestTime_ { 0.0 };
     std::atomic<bool> recoverRequested_ { false };
     std::atomic<bool> recovering_ { false };
     std::atomic<bool> hasError_ { false };
@@ -132,6 +133,7 @@ private:
 
     LatestValue<ControlReference> commandBuffer_; // ROS executor to robot thread.
     LatestValue<FeedbackSnapshot> feedbackBuffer_; // Robot thread to ROS executor.
+    bool userStopped_ = false; // Last published mode, tracked only on the ROS executor.
     std::mutex errorMutex_;
     std::string errorMessage_;
     std::thread controlThread_;

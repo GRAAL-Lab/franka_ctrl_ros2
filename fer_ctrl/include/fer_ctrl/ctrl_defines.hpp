@@ -6,6 +6,7 @@
 #include "fer_model/franka_arm_model.hpp"
 #include <libconfig.h++>
 #include <tpik/TPIKlib.h>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -57,6 +58,9 @@ struct CommandResult {
     std::string message;
 };
 
+/** @brief Relevant StateData.robot_mode values from libfranka, also available in simulator-only builds. */
+enum class RobotMode : std::uint8_t { other = 0, idle = 1, userStopped = 5 };
+
 /** @brief Validated driver feedback; tool pose and Jacobian are expressed in the robot base frame. */
 struct RobotFeedback {
     JointVector jointPosition = HomeJointPosition();
@@ -68,6 +72,14 @@ struct RobotFeedback {
     bool ready = false;
     bool controlActive = false;
     bool hasError = false;
+    std::string error;
+    RobotMode robotMode = RobotMode::other;
+
+    /** @brief The physical switch inhibits motion without a robot or driver error. */
+    bool UserStopped() const
+    {
+        return connected && robotMode == RobotMode::userStopped && !ready && !controlActive && !hasError;
+    }
 };
 
 /** @brief Plane n.dot(position) + offset = 0 in the base frame; positive distance is the safe side. */
@@ -138,6 +150,8 @@ using TasksMap = std::unordered_map<std::string, TaskInfo>;
 
 /** @brief Joint velocity command in rad/s and task errors in radians/metres for one control cycle. */
 struct ControlOutput {
+    /** @brief Send a single enable request on entry to enabling after the readiness checks. */
+    bool requestDriverEnable = false;
     JointVector jointVelocity = JointVector::Zero();
     double jointError = 0.0;
     double linearError = 0.0;

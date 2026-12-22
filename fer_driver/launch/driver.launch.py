@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+import sys
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -12,6 +14,10 @@ def generate_launch_description():
     """Launch the hardware arm and optional gripper with system time."""
     driver_configuration = str(Path(get_package_share_directory('fer_driver')) / 'conf/driver.yaml')
     dynamic_configuration = str(Path(get_package_share_directory('fer_ctrl')) / 'conf/dcl_fer.conf')
+    # Launch pipes node output, so let ROS see whether the user has a terminal.
+    color_env = {}
+    if sys.stdout.isatty() and not os.getenv('NO_COLOR') and 'RCUTILS_COLORIZED_OUTPUT' not in os.environ:
+        color_env['RCUTILS_COLORIZED_OUTPUT'] = '1'
 
     return LaunchDescription([
         DeclareLaunchArgument('namespace', default_value='fer'),
@@ -22,6 +28,7 @@ def generate_launch_description():
         Node(
             package='fer_driver',
             executable='driver_node',
+            additional_env=color_env,
             namespace=LaunchConfiguration('namespace'),
             output='screen',
             parameters=[
@@ -34,6 +41,7 @@ def generate_launch_description():
         Node(
             package='fer_driver',
             executable='gripper_node',
+            additional_env=color_env,
             namespace=LaunchConfiguration('namespace'),
             condition=IfCondition(LaunchConfiguration('with_gripper')),
             output='screen',

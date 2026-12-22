@@ -72,8 +72,13 @@ flag. A small derived task applies that flag after the standard IKCL
 configuration. The source libraries are not modified.
 
 The shared RML Panda model is checked against reference forward kinematics.
-The driver reports `F_T_EE`; the RML tool attachment is updated from it, including
-the fixed 0.107 m joint-7-to-flange transform.
+The RML tool attachment combines the fixed 0.107 m joint-7-to-flange
+transform with the driver's `F_T_EE`. Panda feedback can contain rounded
+rotation entries such as `0.7071`. The kinematic controller uses the nearest
+orthogonal matrix for the flange rotation only if it preserves handedness
+and changes each entry by at most `1e-5`. It keeps the measured translation.
+ROS pose conversion normalizes quaternions within `1e-5` of unit length.
+Incoming poses outside that tolerance fail validation.
 
 ## Commands and states
 
@@ -100,6 +105,10 @@ updating a goal in the current motion state does not run its entry hook again.
 ```mermaid
 stateDiagram-v2
   [*] --> disabled
+  disabled --> idle: enable during user stop
+  idle --> enabling: motion permission restored
+  parked --> enabling: motion permission restored
+  enabling --> parked: driver acknowledges parked hold
   disabled --> enabling: enable with fresh ready feedback
   enabling --> idle: driver acknowledges torque control
   enabling --> fault: timeout or error
@@ -114,11 +123,25 @@ stateDiagram-v2
   parking --> parked: goal reached
   parked --> unparking: unpark
   unparking --> idle: goal reached
-  move_joints_pos --> idle: reached / stop / timeout
-  move_joints_vel --> idle: stop / command expired
-  move_cartesian --> idle: reached / stop / timeout
+  move_joints_pos --> idle: reached / stop / user stop / timeout
+  move_joints_vel --> idle: stop / user stop / command expired
+  move_cartesian --> idle: reached / stop / user stop / timeout
   fault --> disabled: explicit recover after the driver stops
 ```
+
+The kinematic controller's `control_enabled` records software enable.
+The driver's `control_active` reports a running torque session. With fresh
+connected feedback in mode 5 (user stop), no error, `ready=false` and
+`control_active=false`, an enable request goes directly to `idle`.
+A switch release cancels queued and active arm goals. The controller stays
+enabled and returns to `idle` unless the arm was already parked. The dynamic
+node inhibits its output and resets references to measured joint positions.
+
+On a fresh transition to mode 1 (idle) with `ready=true`, the enabled
+controller enters `enabling`, requests driver control once and starts
+`enableTimeout`. The driver requires a fresh hold reference received after
+the request, with zero velocity and acceleration. An interrupted move needs
+a new command. Disable, faults and feedback loss prevent automatic restart.
 
 Disable and stop remain available when feedback is stale. Stop preserves the
 parked state and cancels a pending enable. Idle and parked request zero velocity.
@@ -183,8 +206,9 @@ Eigen matrices. The driver enables libfranka's rate limiting and 100 Hz filter.
 On disable, shutdown, or stale dynamic references, the worker latches stopping
 and generates a local deceleration reference. It waits for the reference and
 measured velocity to settle before returning `MotionFinished`. Invalid model
-data and stop timeouts end the session and latch an error. No previous motion
-resumes without an explicit enable; watchdog errors require explicit recovery.
+data and stop timeouts end the session and latch an error. The driver recognizes
+the specific libfranka 0.9.2 user-stop abort as the end of a torque session.
+Other control exceptions and watchdog errors still require explicit recovery.
 
 Each stage has a watchdog using its operating clock:
 

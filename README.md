@@ -55,10 +55,9 @@ The driver links `Franka::Franka`. CMake requests a minimum version of 0.9 throu
 `find_package(Franka 0.9 REQUIRED)`; 0.9.2 is the build-verified baseline.
 Other releases, including 0.15.0, have not been verified for this stack.
 
-The upstream [realtime host setup](https://frankarobotics.github.io/docs/doc/libfranka/docs/real_time_kernel.html)
-is current Linux kernel and scheduling guidance, independent of the driver API
-version. Use it for host configuration; use the release-pinned references above
-for libfranka API details.
+Before launching on hardware, check the [real-time kernel and scheduling
+permissions](#real-time-setup). The dependency installer leaves these host
+settings unchanged.
 
 Run from this repository root:
 
@@ -104,7 +103,9 @@ and retry the command.
 
 The controller starts in `disabled`. To start torque control without sending a
 motion goal, set the `command_type` field of a `ControlCommand` request to
-`enable`. First check that the backend reports `ready` as true.
+`enable`. In simulation, first check that the backend reports `ready` as
+true. On [hardware with a handheld switch](#handheld-enabling-switch),
+you can request enable before the robot is ready.
 
 ```bash
 ros2 topic echo /fer/state/state_data --once --field ready
@@ -115,7 +116,7 @@ ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand "{command
 ```
 
 `success=True` means the controller accepted the request. If rejected, check
-the response's `res` field. During startup the controller goes from `disabled`
+the response's `res` field. In simulation the controller goes from `disabled`
 through `enabling` to `idle`. Before sending a [motion command](#commands-and-monitoring),
 check for `idle` and `control_active` true. Repeat these snapshots if still enabling.
 
@@ -135,6 +136,67 @@ ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand "{command
 
 Physical robot operation has not been validated here. Check the configured
 park and unpark postures and obstacle planes against the workspace and tool.
+
+### Real-time setup
+
+Run both checks in the terminal you will use to launch ROS 2.
+
+```bash
+cat /sys/kernel/realtime  # Expected: 1 (PREEMPT_RT is active)
+ulimit -r                 # Expected: 99 (maximum real-time priority)
+```
+
+If the kernel check fails, follow [Franka's real-time kernel setup](https://frankarobotics.github.io/docs/doc/libfranka/docs/real_time_kernel.html).
+If both checks pass, continue to [Connect to the robot](#connect-to-the-robot).
+
+#### Fix `unable to set realtime scheduling: Operation not permitted`
+
+If the kernel check returns `1` but `ulimit -r` returns `0`, the driver can
+connect and publish feedback. The failure occurs when libfranka requests
+FIFO priority 99 to start torque control. The ROS `recover` command cannot
+change [Linux scheduling permissions](https://frankarobotics.github.io/docs/doc/libfranka/docs/real_time_kernel.html#allowing-real-time-permissions).
+
+On Ubuntu, run this once for the operator account. Replace `graal` in both
+places if your username differs. This sets the soft and hard real-time
+priority limits for **all programs run by that account**.
+
+```bash
+echo "graal - rtprio 99" | sudo tee /etc/security/limits.d/90-fer-graal.conf
+```
+
+**Log out of all sessions for that account**, including SSH. Wait at least
+15 seconds before logging back in. By default, [systemd keeps the user
+manager running for 10 seconds after logout](https://man7.org/linux/man-pages/man5/logind.conf.5.html#OPTIONS).
+Logging back in too quickly can leave GNOME and VS Code terminals with
+the old limit. Verify the new limit in the terminal that will launch ROS 2.
+
+```bash
+ulimit -r
+# Expected output: 99
+```
+
+If the terminal still prints `0`, check what the systemd user manager
+passes to new processes.
+
+```bash
+systemctl --user show -p DefaultLimitRTPRIO -p DefaultLimitRTPRIOSoft
+```
+
+If both values are still `0` despite the correct login rule, save your work
+and reboot to start a fresh user manager. Verify `ulimit -r` again.
+
+Once the limit is `99`, source `install/setup.bash` again and relaunch ROS 2
+as the operator. Keep `enforce_realtime: true` in [driver.yaml](fer_driver/conf/driver.yaml).
+
+### Connect to the robot
+
+**Before launching ROS 2**, open Franka Desk and select **Activate FCI** in
+the sidebar (required on robot system version 4.2.0 and later). The arm and
+gripper connect to the Franka Control Interface (FCI) at launch, even while
+the controller is `disabled`. The ROS `enable` command requests torque control
+over an existing connection. Before requesting torque control, make sure the
+brakes are unlocked in Desk.
+
 Launch with the robot's IP address. Add `with_gripper:=false` for an arm
 without the Franka hand.
 
@@ -142,16 +204,60 @@ without the Franka hand.
 ros2 launch fer_bringup fer.launch.py isSim:=false robot_ip:=130.251.6.11
 ```
 
-Activate FCI and unlock the brakes in Franka Desk before following the
-[enable and disable sequence](#enable-and-check-control). These commands
-do not operate power or brakes. On disable, the controller inhibits new motion
+**If you see `FCI connection refused`**, stop the launch with Ctrl+C.
+Check that FCI is active in Desk. If the option is missing, check
+**Settings → System → Installed Features** for FCI and see
+[Franka's troubleshooting guide](https://frankarobotics.github.io/docs/troubleshooting.html).
+Once FCI is active, rerun the launch command. The gripper exits on refusal
+and the arm driver does not retry. Neither `recover` nor `enable` reconnects it.
+
+### Handheld enabling switch
+
+With the XY2-AU1 released (**white light**), you can send this request
+from a second terminal after sourcing the workspace.
+
+```bash
+ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand "{command_type: enable}"
+```
+
+With fresh, error-free user-stop feedback, the request succeeds and the
+controller goes straight to `idle`. **You only need to send `enable` once.**
+The controller stays enabled across normal switch releases.
+
+| Switch event | Controller | Arm |
+| --- | --- | --- |
+| Enable with the switch released (white) | `idle`, `control_enabled=true` | Torque control off. Motion requests are rejected. |
+| Robot grants permission (blue) | `enabling` until the driver acknowledges, then `idle` | Torque control starts automatically and holds the measured joint positions. |
+| Release during a move | Returns to `idle`, still enabled | The torque session ends and the move is cancelled. |
+| Restore permission | No new `enable` needed | Holds the current pose. Send a new command to move. |
+
+An already parked arm stays parked across a switch cycle. The driver reads
+robot mode feedback and cannot identify which device granted permission.
+Follow the [Franka Emika Robot manual](https://download.franka.de/Product-Manual-Franka-Emika-Robot_EN_10_2021.pdf#page=75)
+and verify the workspace is clear before permitting motion. Check
+[`control_active` and the controller state](#enable-and-check-control)
+before sending a new command. A rejected or interrupted move is never replayed.
+
+Use `disable` to turn off the controller and prevent torque control from
+starting when permission returns.
+
+```bash
+ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand "{command_type: disable}"
+```
+
+### Stopping and recovery
+
+If the controller enters `fault`, read the reason in the terminal or query
+it with `ros2 topic echo /fer/ctrl/ctrl_data --once --field status`.
+
+The [enable and disable commands](#enable-and-check-control) do not operate power or brakes.
+On disable, the controller inhibits new motion
 and the reference decelerates. The controller stays in `disabling` until fresh
 feedback confirms torque control has stopped. If confirmation takes longer
 than `disableTimeout` (default 5 seconds), the controller enters `fault`.
 
-After control stops, `recover` requests `automaticErrorRecovery()`.
-Connection failures require restarting the driver. Recovery and reconnection
-never resume an old motion.
+After control stops, `recover` requests `automaticErrorRecovery()` on a
+connected arm. Recovery and reconnection never resume an old motion.
 
 ## Launch configuration
 

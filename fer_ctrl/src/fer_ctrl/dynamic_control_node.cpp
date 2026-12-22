@@ -48,8 +48,15 @@ void DynamicControlNode::HandleStateData(const fer_msgs::msg::StateData& message
         return;
     }
     jointPosition_ = jointPosition;
+    driverReady_ = message.ready;
     controlActive_ = message.control_active;
     driverError_ = message.has_error;
+    if (!driverReady_ || !controlActive_ || driverError_) {
+        // A new torque session always starts at the latest measured pose, even
+        // when a stop and re-enable straddle a single reference generator tick.
+        referenceGenerator_->Reset(jointPosition_);
+        requestedVelocity_.setZero();
+    }
     lastFeedbackTime_ = now().seconds();
     receivingFeedback_ = true;
 }
@@ -78,7 +85,8 @@ void DynamicControlNode::Run()
         = receivingFeedback_ && currentTime - lastFeedbackTime_ <= configuration_.feedbackTimeout;
     const bool commandFresh
         = receivingCommands_ && currentTime - lastCommandTime_ <= configuration_.commandTimeout;
-    const bool referenceEnabled = feedbackFresh && commandFresh && controlRequested_ && !driverError_;
+    const bool referenceEnabled = feedbackFresh && commandFresh && controlRequested_ && driverReady_
+        && !driverError_ && (controlActive_ || controllerState_ == "enabling");
 
     // Publish an enabled hold reference while the driver starts torque control.
     // Start integrating velocity requests once feedback acknowledges that control is active.
@@ -93,6 +101,8 @@ void DynamicControlNode::Run()
         status = "Waiting for fresh robot feedback";
     } else if (!commandFresh) {
         status = "Kinematic command timeout";
+    } else if (controlRequested_ && !driverReady_ && !driverError_) {
+        status = "Controller enabled. Robot motion unavailable.";
     } else if (!referenceEnabled) {
         status = "Dynamic control disabled";
     } else if (!controlActive_) {

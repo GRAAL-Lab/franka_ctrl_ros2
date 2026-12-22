@@ -23,11 +23,30 @@
 #include "fer_ctrl/states/state_move_cartesian.hpp"
 #include "fer_ctrl/states/state_fault.hpp"
 
+#include <Eigen/SVD>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
 namespace fer {
+
+namespace {
+
+// Panda F_T_EE can contain rounded entries such as 0.7071. Project only small
+// rounding errors onto a proper rotation, leaving the measured translation intact.
+bool NormalizeFlangeRotation(Eigen::TransformationMatrix& frame)
+{
+    const Eigen::Matrix3d rotation = frame.RotationMatrix();
+    const Eigen::JacobiSVD<Eigen::Matrix3d> svd(rotation, Eigen::ComputeFullU | Eigen::ComputeFullV);
+    const Eigen::Matrix3d normalized = svd.matrixU() * svd.matrixV().transpose();
+    if (normalized.determinant() < 0.0 || (normalized - rotation).cwiseAbs().maxCoeff() > 1e-5) {
+        return false;
+    }
+    frame.RotationMatrix(normalized);
+    return true;
+}
+
+}
 
 TaskPriorityController::TaskPriorityController(const std::string& configurationFile, bool isSim)
 {
@@ -169,20 +188,66 @@ bool TaskPriorityController::SetFeedback(const RobotFeedback& feedback, double r
     const Eigen::RotationMatrix rotation = feedback.toolFrame.RotationMatrix();
     if (!std::isfinite(receiveTime) || !feedback.jointPosition.allFinite()
         || !feedback.jointVelocity.allFinite() || !feedback.toolFrame.allFinite()
-        || !feedback.flangeToTool.allFinite() || !feedback.toolJacobian.allFinite()
-        || (rotation.transpose() * rotation - Eigen::RotationMatrix::Identity()).norm() > 1e-5
-        || std::abs(rotation.determinant() - 1.0) > 1e-5) {
+        || !feedback.flangeToTool.allFinite() || !feedback.toolJacobian.allFinite()) {
         robotInfo_->receivingFeedback = false;
-        SetFault("Invalid robot feedback");
+        SetFault("Nonfinite robot feedback or receive time");
         return false;
     }
+    if ((rotation.transpose() * rotation - Eigen::RotationMatrix::Identity()).norm() > 1e-5
+        || std::abs(rotation.determinant() - 1.0) > 1e-5) {
+        robotInfo_->receivingFeedback = false;
+        SetFault("Invalid tool pose rotation");
+        return false;
+    }
+    auto flangeToTool = feedback.flangeToTool;
+    if (feedback.connected && !NormalizeFlangeRotation(flangeToTool)) {
+        robotInfo_->receivingFeedback = false;
+        SetFault("Invalid flange-to-tool rotation");
+        return false;
+    }
+    HandleMotionPermission(feedback, receiveTime);
     robotInfo_->feedback = feedback;
+    robotInfo_->feedback.flangeToTool = flangeToTool;
     robotInfo_->lastFeedbackTime = receiveTime;
     robotInfo_->receivingFeedback = true;
     armModel_->JointsPosition(feedback.jointPosition);
     armModel_->JointsVelocity(feedback.jointVelocity);
-    armModel_->SetToolFrame(feedback.flangeToTool);
+    armModel_->SetToolFrame(flangeToTool);
     return true;
+}
+
+void TaskPriorityController::HandleMotionPermission(const RobotFeedback& feedback, double receiveTime)
+{
+    // Observe edges even between timer ticks. Never override a pending shutdown or fault.
+    const auto next = controllerFsm_.GetNextStateName();
+    if (next == ID::states::disabled || next == ID::states::disabling || next == ID::states::fault) {
+        return;
+    }
+    const bool wasStopped = robotInfo_->feedback.UserStopped();
+    if (!wasStopped && feedback.robotMode != RobotMode::userStopped) {
+        return;
+    }
+    if (feedback.hasError) {
+        SetFault(feedback.error.empty() ? "Driver reported an error during user stop" : feedback.error);
+    } else if (!feedback.connected || !HasFreshFeedback(receiveTime)) {
+        ChangeState(ID::states::disabling, "Feedback interrupted during user stop");
+    } else if (feedback.UserStopped()) {
+        // Discard both active and queued goals. Re-pressing the switch starts a measured hold.
+        const bool parked = GetState() == ID::states::parked || next == ID::states::parked
+            || (GetState() == ID::states::enabling && controllerFsm_.GetPreviousStateName() == ID::states::parked);
+        const auto& stoppedState = parked ? ID::states::parked : ID::states::idle;
+        if (!wasStopped || next != stoppedState) {
+            robotInfo_->jointsGoal = feedback.jointPosition;
+            robotInfo_->cartesianGoalFrame = feedback.toolFrame;
+            ChangeState(stoppedState, "Motion stopped. Controller enabled. Safety switch released.");
+        }
+    } else if (wasStopped && feedback.robotMode == RobotMode::idle && feedback.ready
+        && !feedback.controlActive) {
+        robotInfo_->status = "Starting torque control at the measured position";
+        controllerFsm_.SetNextState(ID::states::enabling);
+    } else {
+        ChangeState(ID::states::disabling, "Unexpected robot mode during user stop");
+    }
 }
 
 bool TaskPriorityController::HasFreshFeedback(double currentTime) const
@@ -217,6 +282,9 @@ CommandResult TaskPriorityController::ExecuteCommand(const CommandRequest& reque
     if (commandName == "recover" && robotInfo_->feedback.controlActive) {
         return { false, "Disable and wait for control to stop before recovery" };
     }
+    if (!isInterruptCommand && commandName != "enable" && robotInfo_->feedback.UserStopped()) {
+        return { false, "Safety switch released. Send a new command once torque control is active." };
+    }
     if (!isInterruptCommand && commandName != "enable"
         && (!robotInfo_->feedback.controlActive || robotInfo_->feedback.hasError)) {
         return { false, "Enable the controller before moving" };
@@ -225,6 +293,9 @@ CommandResult TaskPriorityController::ExecuteCommand(const CommandRequest& reque
     if (isInterruptCommand && controllerFsm_.GetNextStateName() != GetState()) {
         // SetNextState(current) is a no-op in FSM. Reset its pending target so
         // stop/disable/recover can cancel a transition before the timer applies it.
+        if (commandName == "stop" && GetState() == ID::states::disabled) {
+            robotInfo_->status = "Enable cancelled";
+        }
         controllerFsm_.SetInitState(GetState());
     }
     auto command = commandsMap_.at(commandName);
@@ -271,6 +342,7 @@ ControlOutput TaskPriorityController::Run(double currentTime)
     actionManager_->Time(static_cast<long>(currentTime * 1000.0));
     // Apply pending transitions before the state runs. State execution can queue
     // another transition for the next cycle.
+    const auto previousState = GetState();
     controllerFsm_.SwitchState();
     controllerFsm_.ProcessEventQueue();
     if (GetState() == ID::states::disabling) {
@@ -285,8 +357,23 @@ ControlOutput TaskPriorityController::Run(double currentTime)
         return output;
     }
     if (robotInfo_->feedback.hasError && IsEnabled()) {
-        SetFault("Driver reported an error; recover explicitly");
+        const auto& error = robotInfo_->feedback.error;
+        SetFault(error.empty() ? "Driver reported an error; recover explicitly" : error);
         return output;
+    }
+    if (robotInfo_->feedback.UserStopped()) {
+        // Software enable stays set. The driver cannot start or move in this mode.
+        return output;
+    }
+    if (GetState() == ID::states::enabling && previousState != ID::states::enabling) {
+        // Recheck the latest sample before dispatching the one-shot driver request.
+        const auto& feedback = robotInfo_->feedback;
+        if (!feedback.ready || feedback.controlActive || feedback.robotMode == RobotMode::userStopped
+            || (previousState != ID::states::disabled && feedback.robotMode != RobotMode::idle)) {
+            ChangeState(ID::states::disabled, "Enable cancelled. Robot is no longer ready.");
+            return output;
+        }
+        output.requestDriverEnable = true;
     }
     if (IsEnabled() && GetState() != ID::states::enabling && !robotInfo_->feedback.controlActive) {
         ChangeState(ID::states::disabled, "Driver stopped; enable again to resume");

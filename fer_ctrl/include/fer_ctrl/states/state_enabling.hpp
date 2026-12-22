@@ -14,7 +14,7 @@ public:
     /** @brief Create the state with its default action and completion behavior. */
     Enabling();
     /**
-     * @brief Enter idle on acknowledgement, or fault when enableTimeout expires.
+     * @brief Enter idle or restore parked on acknowledgement. Fault when enableTimeout expires.
      * @return FSM execution or queued-transition result.
      */
     fsm::retval Execute() override;

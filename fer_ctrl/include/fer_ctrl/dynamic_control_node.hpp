@@ -42,6 +42,7 @@ private:
     bool receivingFeedback_ = false;
     bool receivingCommands_ = false;
     bool controlRequested_ = false;
+    bool driverReady_ = false;
     bool controlActive_ = false;
     bool driverError_ = false;
 

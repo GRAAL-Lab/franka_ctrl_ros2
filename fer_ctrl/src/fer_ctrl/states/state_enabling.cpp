@@ -11,6 +11,9 @@ Enabling::Enabling()
 fsm::retval Enabling::Execute()
 {
     if (robotInfo->feedback.controlActive) {
+        if (fsm_->GetPreviousStateName() == ID::states::parked) {
+            return ChangeState(ID::states::parked, "Enabled. Arm remains parked.");
+        }
         return ChangeState(ID::states::idle, "Enabled");
     }
     if (robotInfo->currentTime - robotInfo->stateEntryTime > configuration->enableTimeout) {

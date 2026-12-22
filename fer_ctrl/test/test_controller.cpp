@@ -56,11 +56,11 @@ protected:
     {
         ASSERT_TRUE(SendCommand("enable").success);
         EXPECT_EQ(controller_->GetState(), "disabled");
-        controller_->Run(currentTime_);
+        ASSERT_TRUE(controller_->Run(currentTime_).requestDriverEnable);
         EXPECT_EQ(controller_->GetState(), "enabling");
         feedback_.controlActive = true;
         controller_->SetFeedback(feedback_, currentTime_);
-        controller_->Run(currentTime_);
+        EXPECT_FALSE(controller_->Run(currentTime_).requestDriverEnable);
         EXPECT_EQ(controller_->GetState(), "enabling");
         controller_->Run(currentTime_);
         ASSERT_EQ(controller_->GetState(), "idle");
@@ -381,9 +381,11 @@ TEST_F(ControllerTest, FaultNeedsRecoveryAndExplicitEnable)
 {
     Enable();
     feedback_.hasError = true;
+    feedback_.error = "Real-time scheduling denied";
     controller_->SetFeedback(feedback_, currentTime_);
     EXPECT_TRUE(controller_->Run(currentTime_).jointVelocity.isZero());
     EXPECT_EQ(controller_->GetState(), "fault");
+    EXPECT_EQ(controller_->GetRobotInfo().status, feedback_.error);
     EXPECT_FALSE(SendCommand("enable").success);
     feedback_.controlActive = false;
     controller_->SetFeedback(feedback_, currentTime_);
@@ -489,6 +491,221 @@ TEST(MessageConversions, RMLTransformRoundTripsThroughPoseMessage)
     const auto restored = fer::MessageToPose(fer::PoseToMessage(frame));
     EXPECT_LT((restored - frame).norm(), 1e-12);
     EXPECT_LT((restored.RotationMatrix().ToEulerRPY().ToVector() - orientation.ToVector()).norm(), 1e-12);
+}
+
+TEST_F(ControllerTest, AcceptsRoundedPandaToolOrientationWhileDisabled)
+{
+    // Measured Panda pose. The quaternion's norm differs from one by 2.6e-6.
+    geometry_msgs::msg::Pose pose;
+    pose.orientation.x = 0.10027373755057223;
+    pose.orientation.y = 0.6227376038219474;
+    pose.orientation.z = -0.1998504081305049;
+    pose.orientation.w = 0.7497984485602028;
+    feedback_.toolFrame = fer::MessageToPose(pose);
+    feedback_.ready = false;
+    ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+    EXPECT_EQ(controller_->GetState(), "disabled");
+    const auto result = SendCommand("enable");
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.message.find("recover"), std::string::npos);
+    const auto rotation = feedback_.toolFrame.RotationMatrix();
+    EXPECT_TRUE((rotation.transpose() * rotation).isIdentity(1e-12));
+}
+
+TEST_F(ControllerTest, RestoringPermissionWithoutEnableDoesNotStartControl)
+{
+    feedback_.ready = false;
+    feedback_.robotMode = fer::RobotMode::userStopped;
+    ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+    EXPECT_FALSE(SendCommand("park").success);
+    for (bool ready : { false, true }) {
+        currentTime_ += 0.01;
+        feedback_.ready = ready;
+        feedback_.robotMode = ready ? fer::RobotMode::idle : fer::RobotMode::userStopped;
+        ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+        EXPECT_TRUE(controller_->HasFreshFeedback(currentTime_));
+        EXPECT_FALSE(controller_->Run(currentTime_).requestDriverEnable);
+        EXPECT_EQ(controller_->GetState(), "disabled");
+    }
+    EXPECT_TRUE(SendCommand("enable").success);
+}
+
+TEST_F(ControllerTest, EnableWhileStoppedIsIdleWithoutTorqueOrTimeout)
+{
+    feedback_.ready = false;
+    feedback_.robotMode = fer::RobotMode::userStopped;
+    ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+    ASSERT_TRUE(SendCommand("enable").success);
+    for (int tick = 0; tick < 60; ++tick) {
+        currentTime_ += 0.1;
+        ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+        const auto output = controller_->Run(currentTime_);
+        EXPECT_FALSE(output.requestDriverEnable);
+        EXPECT_TRUE(output.jointVelocity.isZero());
+        EXPECT_TRUE(controller_->IsEnabled());
+        ASSERT_EQ(controller_->GetState(), "idle");
+    }
+    EXPECT_TRUE(SendCommand("enable").success);
+    EXPECT_FALSE(SendCommand("park").success);
+    ASSERT_TRUE(SendCommand("stop").success);
+    EXPECT_FALSE(controller_->Run(currentTime_).requestDriverEnable);
+    EXPECT_TRUE(controller_->IsEnabled());
+    feedback_.ready = true;
+    feedback_.robotMode = fer::RobotMode::idle;
+    ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+    ASSERT_TRUE(controller_->Run(currentTime_).requestDriverEnable);
+    EXPECT_EQ(controller_->GetState(), "enabling");
+    EXPECT_FALSE(controller_->Run(currentTime_).requestDriverEnable);
+    EXPECT_FALSE(SendCommand("park").success);
+    feedback_.controlActive = true;
+    ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+    EXPECT_FALSE(controller_->Run(currentTime_).requestDriverEnable);
+    EXPECT_TRUE(controller_->Run(currentTime_).jointVelocity.isZero());
+    EXPECT_EQ(controller_->GetState(), "idle");
+}
+
+TEST_F(ControllerTest, UserStopCancelsActiveAndQueuedMotionWithoutDisabling)
+{
+    Enable();
+    for (bool queued : { false, true }) {
+        fer::CommandRequest move;
+        move.commandType = "move_joint_i_vel";
+        move.jointSetpoint = { 0.1 };
+        ASSERT_TRUE(controller_->ExecuteCommand(move, currentTime_).success);
+        if (!queued) {
+            ASSERT_GT(controller_->Run(currentTime_).jointVelocity.norm(), 0.0);
+        }
+        feedback_.ready = false;
+        feedback_.controlActive = false;
+        feedback_.robotMode = fer::RobotMode::userStopped;
+        ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+        EXPECT_EQ(controller_->GetState(), "idle");
+        EXPECT_TRUE(controller_->IsEnabled());
+        EXPECT_TRUE(controller_->GetRobotInfo().velocityGoal.isZero());
+        EXPECT_FALSE(controller_->ExecuteCommand(move, currentTime_).success);
+        EXPECT_TRUE(controller_->Run(currentTime_).jointVelocity.isZero());
+
+        feedback_.ready = true;
+        feedback_.robotMode = fer::RobotMode::idle;
+        controller_->SetFeedback(feedback_, currentTime_);
+        const auto hold = controller_->Run(currentTime_);
+        EXPECT_TRUE(hold.requestDriverEnable);
+        EXPECT_TRUE(hold.jointVelocity.isZero());
+        feedback_.controlActive = true;
+        controller_->SetFeedback(feedback_, currentTime_);
+        controller_->Run(currentTime_);
+        EXPECT_TRUE(controller_->Run(currentTime_).jointVelocity.isZero());
+        EXPECT_EQ(controller_->GetState(), "idle");
+    }
+}
+
+TEST_F(ControllerTest, UserStopDuringDriverStartupReturnsToEnabledIdle)
+{
+    ASSERT_TRUE(SendCommand("enable").success);
+    ASSERT_TRUE(controller_->Run(currentTime_).requestDriverEnable);
+    feedback_.ready = false;
+    feedback_.robotMode = fer::RobotMode::userStopped;
+    controller_->SetFeedback(feedback_, currentTime_);
+    EXPECT_FALSE(controller_->Run(currentTime_).requestDriverEnable);
+    EXPECT_EQ(controller_->GetState(), "idle");
+    EXPECT_TRUE(controller_->IsEnabled());
+}
+
+TEST_F(ControllerTest, SwitchCyclePreservesParkedRestrictions)
+{
+    Enable();
+    ASSERT_TRUE(SendCommand("park").success);
+    controller_->Run(currentTime_);
+    feedback_.jointPosition = controller_->GetConfiguration().parkedJointsPos;
+    controller_->SetFeedback(feedback_, currentTime_);
+    controller_->Run(currentTime_);
+    controller_->Run(currentTime_);
+    ASSERT_EQ(controller_->GetState(), "parked");
+
+    feedback_.controlActive = false;
+    feedback_.ready = false;
+    feedback_.robotMode = fer::RobotMode::userStopped;
+    controller_->SetFeedback(feedback_, currentTime_);
+    EXPECT_EQ(controller_->GetState(), "parked");
+    EXPECT_TRUE(controller_->IsEnabled());
+    EXPECT_FALSE(SendCommand("unpark").success);
+    feedback_.ready = true;
+    feedback_.robotMode = fer::RobotMode::idle;
+    controller_->SetFeedback(feedback_, currentTime_);
+    ASSERT_TRUE(controller_->Run(currentTime_).requestDriverEnable);
+    feedback_.controlActive = true;
+    controller_->SetFeedback(feedback_, currentTime_);
+    controller_->Run(currentTime_);
+    controller_->Run(currentTime_);
+    EXPECT_EQ(controller_->GetState(), "parked");
+    EXPECT_TRUE(SendCommand("unpark").success);
+}
+
+TEST_F(ControllerTest, UserStopCannotOverrideShutdownFaultOrFeedbackLoss)
+{
+    for (const std::string reason : { "disable", "recover", "timeout", "gap", "error", "mode" }) {
+        SCOPED_TRACE(reason);
+        controller_ = MakeController();
+        feedback_.robotMode = fer::RobotMode::userStopped;
+        feedback_.ready = false;
+        ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+        ASSERT_TRUE(SendCommand("enable").success);
+        ASSERT_FALSE(controller_->Run(currentTime_).requestDriverEnable);
+        if (reason == "timeout" || reason == "gap") {
+            currentTime_ += controller_->GetConfiguration().feedbackTimeout + 0.1;
+            if (reason == "timeout") {
+                EXPECT_FALSE(controller_->Run(currentTime_).requestDriverEnable);
+            }
+        } else if (reason == "error" || reason == "mode") {
+            feedback_.hasError = reason == "error";
+            if (reason == "mode") {
+                feedback_.robotMode = fer::RobotMode::other;
+            }
+            ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+            feedback_.hasError = false;
+        } else {
+            ASSERT_TRUE(SendCommand(reason).success);
+        }
+        feedback_.ready = true;
+        feedback_.robotMode = fer::RobotMode::idle;
+        ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+        for (int i = 0; i < 3; ++i) {
+            EXPECT_FALSE(controller_->Run(currentTime_).requestDriverEnable);
+            EXPECT_FALSE(controller_->IsEnabled());
+        }
+        EXPECT_EQ(controller_->GetState(), reason == "error" ? "fault" : "disabled");
+    }
+}
+
+TEST(MessageConversions, RejectsInvalidQuaternionsBeforeNormalization)
+{
+    geometry_msgs::msg::Pose pose;
+    for (double w : { 0.0, 1.00002, std::numeric_limits<double>::quiet_NaN() }) {
+        pose.orientation.w = w;
+        EXPECT_THROW(fer::MessageToPose(pose), std::invalid_argument);
+    }
+}
+
+TEST_F(ControllerTest, NormalizesRoundedFlangeRotationAndPreservesToolOffset)
+{
+    const double c = 0.707099974155426;
+    feedback_.flangeToTool << c, c, 0, 0, -c, c, 0, 0, 0, 0, 1, 0.10339999943971634, 0, 0, 0, 1;
+    const auto q = fer::PoseToMessage(feedback_.flangeToTool).orientation;
+    EXPECT_NEAR(Eigen::Quaterniond(q.w, q.x, q.y, q.z).norm(), 1.0, 1e-12);
+    ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+    const auto& frame = controller_->GetRobotInfo().feedback.flangeToTool;
+    EXPECT_TRUE(frame.RotationMatrix().isApprox(model_.FlangeToTool().RotationMatrix(), 1e-12));
+    EXPECT_EQ(frame.TranslationVector(), feedback_.flangeToTool.TranslationVector());
+}
+
+TEST_F(ControllerTest, RejectsDistortedOrReflectedFlangeRotation)
+{
+    for (double z : { 1.00002, -1.0 }) {
+        feedback_.flangeToTool(2, 2) = z;
+        EXPECT_FALSE(controller_->SetFeedback(feedback_, currentTime_));
+        EXPECT_EQ(controller_->GetState(), "fault");
+        EXPECT_EQ(controller_->GetRobotInfo().status, "Invalid flange-to-tool rotation");
+    }
 }
 
 TEST_F(ControllerTest, CartesianLoopConvergesThroughRealTPIKSolver)

@@ -31,7 +31,11 @@ fsm::retval GenericState::OnEntry()
     if (!actionManager->SetAction(actionName_, moving && configuration->actionTransitionDuration > 0.0)) {
         throw std::runtime_error("Cannot select task-priority action: " + actionName_);
     }
-    std::cout << tc::blu << "[KCL] Entering state: " << tc::bluL << stateName_ << tc::none << std::endl;
+    if (stateName_ == ID::states::fault) {
+        std::cerr << tc::redL << "[KCL] Entering state: fault - " << robotInfo->status << tc::none << std::endl;
+    } else {
+        std::cout << tc::blu << "[KCL] Entering state: " << tc::bluL << stateName_ << tc::none << std::endl;
+    }
     return fsm::ok;
 }
 

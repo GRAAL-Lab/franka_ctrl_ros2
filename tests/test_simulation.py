@@ -451,6 +451,71 @@ class SimulationTest(unittest.TestCase):
         self.until(lambda: not self.state.has_error)
         self.assertFalse(self.state.control_active)
 
+    def test_handheld_switch_keeps_controller_enabled(self):
+        """Exercise the control service with synthetic arm feedback and a recording driver."""
+        state = StateData()
+        state.connected = True
+        state.robot_mode = 5
+        state.header.frame_id = 'panda_link0'
+        state.joint_state.name = [f'panda_joint{index}' for index in range(1, 8)]
+        state.joint_state.position = [0.0, -0.78, 0.0, -2.35, 0.0, 1.57, 0.78]
+        state.joint_state.velocity = [0.0] * 7
+        state.tool_pose.orientation.w = 1.0
+        state.flange_to_tool = [float(i % 5 == 0) for i in range(16)]
+        requests = []
+
+        def driver(request, response):
+            requests.append((request.command_type, state.robot_mode))
+            response.success = state.ready
+            return response
+
+        self.node.create_service(DriverCommand, 'driver/command', driver)
+        publisher = self.node.create_publisher(StateData, 'state/state_data', qos_profile_sensor_data)
+        self.node.create_timer(0.01, lambda: publisher.publish(state))
+        self.start(['ros2', 'run', 'fer_ctrl', 'kinematic_control_node', '--ros-args',
+                    '-r', f'__ns:={self.namespace}'])
+        self.start(['ros2', 'run', 'fer_ctrl', 'dynamic_control_node', '--ros-args',
+                    '-r', f'__ns:={self.namespace}'])
+        self.until(lambda: self.control is not None and self.dynamic is not None
+                   and publisher.get_subscription_count() >= 3)
+        baseline = self.feedback_count
+        self.until(lambda: self.feedback_count >= baseline + 20)
+        result = self.command('enable')
+        self.assertTrue(result.success, result.res)
+        self.until(lambda: self.control.ctrl_state == 'idle' and self.control.control_enabled
+                   and self.dynamic.ctrl_state == 'idle')
+        self.assertFalse(self.dynamic.control_enabled)
+        self.assertFalse(self.command('park').success)
+        self.assertEqual(requests, [])
+
+        for cycle in range(2):
+            # Permit torque control. The first dynamic reference must be a measured hold.
+            state.ready = True
+            state.robot_mode = 1
+            self.until(lambda: len(requests) > cycle and self.control.ctrl_state == 'enabling'
+                       and self.dynamic.control_enabled)
+            self.assertEqual(list(self.dynamic.joint_positions), list(state.joint_state.position))
+            self.assertEqual(list(self.dynamic.joint_velocities), [0.0] * 7)
+            self.assertEqual(list(self.dynamic.joint_accelerations), [0.0] * 7)
+            state.control_active = True
+            state.robot_mode = 2
+            self.until(lambda: self.control.ctrl_state == 'idle' and self.dynamic.ctrl_state == 'idle')
+            self.assertEqual(list(self.control.joint_velocities), [0.0] * 7)
+            self.assertTrue(self.command('move_joint_i_vel', joint_index=0, joint_setpoint=[0.1]).success)
+            self.until(lambda: self.dynamic.joint_velocities[0] > 0)
+
+            # Release during motion. The interrupted goal must never resume.
+            state.control_active = False
+            state.ready = False
+            state.robot_mode = 5
+            state.joint_state.position[0] += 0.02
+            self.until(lambda: self.control.ctrl_state == 'idle' and not self.dynamic.control_enabled
+                       and self.dynamic.joint_positions[0] == state.joint_state.position[0])
+            self.assertTrue(self.control.control_enabled)
+            self.assertEqual(list(self.control.joint_velocities), [0.0] * 7)
+            self.assertFalse(self.command('park').success)
+            self.assertEqual(requests, [('enable', 1)] * (cycle + 1))
+
     def start_control_stack(self):
         """Start and enable the simulator/controllers needed by process-loss tests."""
         simulator = self.start(['ros2', 'run', 'fer_sim', 'simulator_node', '--ros-args',

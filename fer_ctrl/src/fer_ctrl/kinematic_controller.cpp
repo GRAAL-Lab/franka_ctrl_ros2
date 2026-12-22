@@ -71,6 +71,8 @@ void KinematicController::HandleStateData(const fer_msgs::msg::StateData& messag
         feedback.ready = message.ready;
         feedback.controlActive = message.control_active;
         feedback.hasError = message.has_error;
+        feedback.error = message.error;
+        feedback.robotMode = static_cast<RobotMode>(message.robot_mode);
         if (!controller_->SetFeedback(feedback, now().seconds()) || !feedback.connected) {
             return;
         }
@@ -117,7 +119,8 @@ void KinematicController::HandleControlCommand(fer_msgs::srv::ControlCommand::Re
         return;
     }
 
-    if (driverOperation && driverClient_->service_is_ready()) {
+    // Enable is dispatched by Run only after the FSM enters enabling.
+    if (driverOperation && request->command_type != "enable" && driverClient_->service_is_ready()) {
         auto driverRequest = std::make_shared<fer_msgs::srv::DriverCommand::Request>();
         driverRequest->command_type = request->command_type;
         SendDriverCommand(driverClient_, driverRequest);
@@ -208,6 +211,15 @@ void KinematicController::Run()
     try {
         ControlOutput output = controller_->Run(now().seconds());
         CheckDriverResponses();
+        if (output.requestDriverEnable && controller_->GetState() == ID::states::enabling) {
+            if (driverClient_->service_is_ready()) {
+                auto request = std::make_shared<fer_msgs::srv::DriverCommand::Request>();
+                request->command_type = "enable";
+                SendDriverCommand(driverClient_, request);
+            } else {
+                controller_->SetFault("Arm driver service unavailable during enable");
+            }
+        }
         PublishControl(output);
         PublishTasksInfo(output);
     } catch (const std::exception& exception) {

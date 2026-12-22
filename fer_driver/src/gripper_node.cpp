@@ -1,4 +1,5 @@
 #include "fer_driver/franka_gripper.hpp"
+#include "fer_driver/driver_errors.hpp"
 
 int main(int argc, char** argv)
 {
@@ -8,7 +9,8 @@ int main(int argc, char** argv)
         executor.add_node(std::make_shared<fer::FrankaGripper>());
         executor.spin();
     } catch (const std::exception& exception) {
-        RCLCPP_FATAL(rclcpp::get_logger("fer_gripper"), "%s", exception.what());
+        const auto message = fer::ConnectionErrorMessage(exception.what());
+        RCLCPP_FATAL(rclcpp::get_logger("fer_gripper"), "%s", message.c_str());
         rclcpp::shutdown();
         return 1;
     }

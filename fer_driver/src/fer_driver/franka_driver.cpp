@@ -1,10 +1,14 @@
 #include "fer_driver/franka_driver.hpp"
+#include "fer_driver/driver_errors.hpp"
 #include "fer_msgs/conversions.hpp"
 #include "fer_msgs/fer_defines.hpp"
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <algorithm>
 #include <chrono>
+#include <franka/exception.h>
+#include <sched.h>
+#include <sys/resource.h>
 
 using std::placeholders::_1;
 using std::placeholders::_2;
@@ -15,6 +19,19 @@ FrankaDriver::FrankaDriver()
     : Node("driver_node")
 {
     LoadConfiguration();
+    // libfranka requests the maximum FIFO priority only when control starts.
+    // Report the launch session's limit early without changing scheduling policy.
+    if (enforceRealtime_) {
+        struct rlimit limit {};
+        const int priority = sched_get_priority_max(SCHED_FIFO);
+        if (priority > 0 && getrlimit(RLIMIT_RTPRIO, &limit) == 0
+            && limit.rlim_cur < static_cast<rlim_t>(priority)) {
+            RCLCPP_WARN(get_logger(),
+                "[Driver] Real-time priority limit is %lu. libfranka requests %d. "
+                "Torque control may fail. Check 'ulimit -r' and the README real-time setup.",
+                static_cast<unsigned long>(limit.rlim_cur), priority);
+        }
+    }
     dynamicController_ = std::make_unique<DynamicController>(configuration_);
     stopReferenceGenerator_ = std::make_unique<JointReferenceGenerator>(configuration_);
     InitializeROSInterfaces();
@@ -94,6 +111,7 @@ void FrankaDriver::HandleDriverCommand(fer_msgs::srv::DriverCommand::Request::Sh
             response->success = false;
             response->message = "Driver is not ready, already controlling, or recovery is required";
         } else {
+            enableRequestTime_.store(SteadyTime());
             enableRequested_.store(true);
             response->message = "Enable accepted; waiting for fresh dynamic references";
         }
@@ -151,16 +169,25 @@ void FrankaDriver::RunRobotThread()
             }
             commandBuffer_.Consume(controlReference_);
             bool commandFresh = SteadyTime() - controlReference_.receivedTime <= commandTimeout_;
-            if (enableRequested_.load() && !hasError_.load() && controlReference_.enabled && commandFresh) {
+            // Never reopen a session on a reference from the interrupted motion.
+            if (enableRequested_.load() && ready_.load() && !hasError_.load()
+                && controlReference_.enabled && commandFresh
+                && controlReference_.receivedTime >= enableRequestTime_.load()
+                && controlReference_.velocity == std::array<double, ARM_JOINTS> {}
+                && controlReference_.acceleration == std::array<double, ARM_JOINTS> {}) {
                 RunControlLoop();
             } else {
                 snapshot = CaptureFeedback(robot_->readOnce(), false);
+                if (!snapshot.ready) {
+                    // A change of mode before startup invalidates any pending driver request.
+                    enableRequested_.store(false);
+                }
                 feedbackBuffer_.Publish(snapshot);
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
         }
     } catch (const std::exception& exception) {
-        SetError(exception.what());
+        SetError(ConnectionErrorMessage(exception.what()));
         connected_.store(false);
         ready_.store(false);
         controlActive_.store(false);
@@ -184,18 +211,28 @@ void FrankaDriver::RunControlLoop()
     controlActive_.store(true);
     try {
         robot_->control(std::bind(&FrankaDriver::ComputeTorqueCommand, this, _1, _2), true, 100.0);
-        if (watchdogExpired_) {
-            SetError("Dynamic command watchdog expired; recover before enabling");
-        } else if (invalidDynamics_) {
-            SetError("Invalid dynamic model, torque state or controller output");
-        } else if (stopTimedOut_) {
-            SetError("Torque control stop did not settle before timeout");
+    } catch (const franka::ControlException& exception) {
+        if (IsUserStopAbort(exception.what())) {
+            // The next readOnce reports the physical mode and any real robot errors.
+            ready_.store(false);
+        } else {
+            SetError(exception.what());
         }
+    } catch (const franka::RealtimeException& exception) {
+        SetError(std::string(exception.what())
+            + ". Check the host real-time kernel and 'ulimit -r', then relaunch from a fresh login.");
     } catch (const std::exception& exception) {
         SetError(exception.what());
     }
-    controlActive_.store(false);
     enableRequested_.store(false);
+    controlActive_.store(false);
+    if (watchdogExpired_) {
+        SetError("Dynamic command watchdog expired; recover before enabling");
+    } else if (invalidDynamics_) {
+        SetError("Invalid dynamic model, torque state or controller output");
+    } else if (stopTimedOut_) {
+        SetError("Torque control stop did not settle before timeout");
+    }
 }
 
 franka::Torques FrankaDriver::ComputeTorqueCommand(const franka::RobotState& state, franka::Duration period)
@@ -272,7 +309,7 @@ FrankaDriver::FeedbackSnapshot FrankaDriver::CaptureFeedback(
     snapshot.massMatrix = model_->mass(state);
     snapshot.coriolis = model_->coriolis(state);
     snapshot.connected = true;
-    snapshot.controlActive = controlActive;
+    snapshot.controlActive = controlActive && state.robot_mode != franka::RobotMode::kUserStopped;
     snapshot.hasError = static_cast<bool>(state.current_errors) || hasError_.load();
     snapshot.ready = !snapshot.hasError
         && (state.robot_mode == franka::RobotMode::kIdle || state.robot_mode == franka::RobotMode::kMove);
@@ -289,6 +326,14 @@ void FrankaDriver::PublishFeedback()
     if (!feedbackBuffer_.Consume(snapshot)) {
         return;
     }
+
+    const bool userStopped = snapshot.connected
+        && snapshot.robotMode == static_cast<uint8_t>(franka::RobotMode::kUserStopped);
+    if (userStopped && !userStopped_) {
+        RCLCPP_WARN(get_logger(), "[Driver] Motion blocked (white light). "
+                                  "Restoring permission (blue light) will not resume a previous move.");
+    }
+    userStopped_ = userStopped;
 
     fer_msgs::msg::StateData message;
     message.header.stamp = now();

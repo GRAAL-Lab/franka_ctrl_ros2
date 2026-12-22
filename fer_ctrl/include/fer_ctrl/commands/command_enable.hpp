@@ -8,7 +8,7 @@
 namespace fer {
 namespace commands {
 
-/** @brief Request driver enabling after checking readiness; accept an already enabled idle controller. */
+/** @brief Accept enable when ready or waiting for the handheld switch, without queuing motion. */
 class Enable : public GenericCommand {
 public:
     /**

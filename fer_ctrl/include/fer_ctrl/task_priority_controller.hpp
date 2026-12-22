@@ -52,7 +52,7 @@ public:
 
     /** @brief Return the current FSM state identifier. */
     std::string GetState() const;
-    /** @brief Return true when control is requested, including enabling; false while disabling. */
+    /** @brief Logical controller enable, independent of the arm's physical motion permission. */
     bool IsEnabled() const;
     /**
      * @brief Check connected feedback against the configured timeout.
@@ -81,6 +81,8 @@ private:
     void ConfigureStateMachine(libconfig::Config& configuration, bool isSim);
     /** @brief Register allowed state transitions and commands, including simulation-only permissions. */
     void ConfigureStatePermissions(bool isSim);
+    /** @brief Cancel goals on a user stop and request a new hold only on a fresh return to idle. */
+    void HandleMotionPermission(const RobotFeedback& feedback, double receiveTime);
     /** @brief Update the state and Jacobian of every enabled task. */
     void UpdateTasks();
     /** @brief Clamp output velocities using position margins and configured velocity saturation. */
