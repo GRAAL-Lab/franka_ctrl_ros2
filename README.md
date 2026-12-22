@@ -23,8 +23,8 @@ Coriolis vector. Both backends publish feedback on `/fer/state/state_data`.
 
 The two controller configurations are:
 
-- [kcl_fer.conf](fer_ctrl/conf/kcl_fer.conf): tasks, activation parameters, gains,
-  saturations, priority levels, actions, state/action mappings, and park/unpark postures.
+- [kcl_fer.conf](fer_ctrl/conf/kcl_fer.conf) sets [goal tolerances](#goal-feedback-and-tolerances),
+  timeouts, tasks, gains, priority levels, actions and park/unpark postures.
 - [dcl_fer.conf](fer_ctrl/conf/dcl_fer.conf): computed-torque or joint-impedance
   control, joint gains, reference velocity/acceleration/jerk limits, torque limits,
   and torque-rate limits.
@@ -238,6 +238,13 @@ and verify the workspace is clear before permitting motion. Check
 [`control_active` and the controller state](#enable-and-check-control)
 before sending a new command. A rejected or interrupted move is never replayed.
 
+If feedback pauses while libfranka ends the torque session, the watchdog
+inhibits output after `feedbackTimeout` (0.20 s). You may briefly see
+`disabling`. When the driver confirms the switch stopped that same session,
+the controller returns to enabled `idle` or `parked`. An unconfirmed interruption
+requires an explicit `enable` after the problem is resolved. The terminal
+shows the reason for entering `disabling`.
+
 Use `disable` to turn off the controller and prevent torque control from
 starting when permission returns.
 
@@ -355,6 +362,44 @@ requests postmultiply the tool transform.
 Park/unpark move to configured joint postures. Check these postures and the
 configured obstacle planes against the installed workspace and tool.
 The software `stop` command is separate from the physical emergency-stop system.
+
+### Goal feedback and tolerances
+
+A successful `ControlCommand` response means the controller accepted the request.
+When a position move finishes, the terminal reports **goal reached** or
+**move timed out**, with the measured errors and limits. Read the latest
+status and monitor live errors from a second terminal.
+
+```bash
+ros2 topic echo /fer/ctrl/ctrl_data --once --field status
+ros2 topic echo /fer/ctrl/task_status
+```
+
+For example, a completed Cartesian move can report
+`Cartesian goal reached. Position error 0.0016 m (limit 0.002 m), rotation error 0.007 rad (limit 0.01 rad).`
+The status message remains available in idle until another command or event
+updates it. The live error fields return to zero in idle. A cancelled move
+also returns to idle, so check the status to distinguish the outcomes.
+
+Set these positive values in [fer_ctrl/conf/kcl_fer.conf](fer_ctrl/conf/kcl_fer.conf).
+Both measurements for a move must be **strictly below** their limits on the same cycle.
+
+| Move | Measurement | Setting | Default |
+| --- | --- | --- | --- |
+| Cartesian | Tool position error norm | `linearErrorThreshold` | 0.002 m (2 mm) |
+| Cartesian | Tool rotation error norm | `angularErrorThreshold` | 0.01 rad |
+| Joint position, park, unpark | Largest absolute joint error | `jointErrorThreshold` | 0.01 rad |
+| Joint position, park, unpark | Largest absolute measured joint speed | `jointVelocityThreshold` | 0.03 rad/s |
+
+`moveTimeout` defaults to 30 s. If the move times out, the controller requests
+zero velocity and returns to idle. A timeout does not count as reaching the goal.
+The separate `maxTrackingError` in [dcl_fer.conf](fer_ctrl/conf/dcl_fer.conf)
+limits the joint tracking correction to 0.10 rad by default. It does not trigger
+goal completion or a tracking fault.
+
+Restart with [`kcl_config`](#launch-configuration) pointing to the edited file.
+If you use the default installed copy, rebuild `fer_ctrl` first unless your
+installation links to the source file.
 
 ### Monitor control
 

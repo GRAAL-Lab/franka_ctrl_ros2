@@ -63,6 +63,7 @@ private:
     std::string baseFrame_;
     std::string toolFrame_;
     std::string goalFrame_;
+    uint64_t lastActiveStampNs_ = 0;
     std::vector<PendingDriverRequest> pendingRequests_;
     DriverClient::SharedPtr driverClient_;
     DriverClient::SharedPtr gripperClient_;

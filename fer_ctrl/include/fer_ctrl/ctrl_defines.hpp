@@ -74,6 +74,8 @@ struct RobotFeedback {
     bool hasError = false;
     std::string error;
     RobotMode robotMode = RobotMode::other;
+    /** @brief The driver confirmed a user-stop abort of the immediately preceding active sample. */
+    bool userStopAbort = false;
 
     /** @brief The physical switch inhibits motion without a robot or driver error. */
     bool UserStopped() const
@@ -98,6 +100,7 @@ struct KCLConfiguration {
     double linearErrorThreshold = 0.002;
     double angularErrorThreshold = 0.01;
     double jointErrorThreshold = 0.01;
+    double jointVelocityThreshold = 0.03;
     double feedbackTimeout = 0.2;
     double velocityCommandTimeout = 0.3;
     double moveTimeout = 30.0;
@@ -119,6 +122,9 @@ struct KCLConfiguration {
     void ConfigureFromFile(libconfig::Config& configuration);
 };
 
+/** @brief Report a position move's outcome on the cycle that finishes it. */
+enum class GoalResult { none, reached, timedOut };
+
 /**
  * @brief State shared by the controller commands and FSM states.
  * @details All time fields use seconds from the clock supplied to TaskPriorityController.
@@ -133,6 +139,7 @@ struct RobotInfo {
     double lastVelocityCommandTime = 0.0;
     std::string toolID = "Panda_Tool";
     std::string status = "Waiting for feedback and enable";
+    GoalResult goalResult = GoalResult::none;
     JointVector jointsGoal = HomeJointPosition();
     JointVector velocityGoal = JointVector::Zero();
     Eigen::TransformationMatrix cartesianGoalFrame;

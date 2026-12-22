@@ -1,5 +1,7 @@
 #include "fer_ctrl/states/state_move_joints_pos.hpp"
 
+#include <sstream>
+
 namespace fer {
 namespace states {
 
@@ -50,14 +52,20 @@ fsm::retval MoveJointsPos::Execute()
     task->Reference() = robotInfo->jointsGoal;
     robotInfo->jointError = (robotInfo->jointsGoal - robotInfo->feedback.jointPosition).cwiseAbs().maxCoeff();
 
-    if (robotInfo->jointError < configuration->jointErrorThreshold
-        && robotInfo->feedback.jointVelocity.cwiseAbs().maxCoeff() < 0.03) {
-        return ChangeState(completionState_, "Joint goal reached");
+    const double speed = robotInfo->feedback.jointVelocity.cwiseAbs().maxCoeff();
+    const bool reached = robotInfo->jointError < configuration->jointErrorThreshold
+        && speed < configuration->jointVelocityThreshold;
+    if (!reached && robotInfo->currentTime - robotInfo->stateEntryTime <= configuration->moveTimeout) {
+        return fsm::ok;
     }
-    if (robotInfo->currentTime - robotInfo->stateEntryTime > configuration->moveTimeout) {
-        return ChangeState(ID::states::idle, "Joint move timed out");
-    }
-    return fsm::ok;
+
+    robotInfo->goalResult = reached ? GoalResult::reached : GoalResult::timedOut;
+    std::ostringstream result;
+    result << (reached ? "Joint goal reached" : "Joint move timed out")
+           << ". Max position error " << robotInfo->jointError << " rad (limit "
+           << configuration->jointErrorThreshold << " rad), max speed " << speed << " rad/s (limit "
+           << configuration->jointVelocityThreshold << " rad/s).";
+    return ChangeState(reached ? completionState_ : ID::states::idle, result.str());
 }
 
 }

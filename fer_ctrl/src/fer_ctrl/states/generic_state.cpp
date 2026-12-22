@@ -33,6 +33,9 @@ fsm::retval GenericState::OnEntry()
     }
     if (stateName_ == ID::states::fault) {
         std::cerr << tc::redL << "[KCL] Entering state: fault - " << robotInfo->status << tc::none << std::endl;
+    } else if (stateName_ == ID::states::disabling) {
+        std::cerr << tc::yellow << "[KCL] Entering state: disabling - " << robotInfo->status << tc::none
+                  << std::endl;
     } else {
         std::cout << tc::blu << "[KCL] Entering state: " << tc::bluL << stateName_ << tc::none << std::endl;
     }

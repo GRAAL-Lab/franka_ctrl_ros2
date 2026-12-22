@@ -611,6 +611,94 @@ TEST_F(ControllerTest, UserStopDuringDriverStartupReturnsToEnabledIdle)
     EXPECT_TRUE(controller_->IsEnabled());
 }
 
+TEST_F(ControllerTest, DelayedUserStopCancelsCartesianGoalOnEitherSideOfWatchdogTick)
+{
+    for (bool timerFirst : { false, true }) {
+        SCOPED_TRACE(timerFirst);
+        controller_ = MakeController();
+        feedback_.ready = true;
+        feedback_.controlActive = false;
+        feedback_.robotMode = fer::RobotMode::idle;
+        feedback_.userStopAbort = false;
+        ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+        Enable();
+        fer::CommandRequest move;
+        move.commandType = "move_cartesian";
+        move.moveType = "relative";
+        move.targetPosition.z() = 0.02;
+        ASSERT_TRUE(controller_->ExecuteCommand(move, currentTime_).success);
+        ASSERT_GT(controller_->Run(currentTime_).jointVelocity.norm(), 0.0);
+        currentTime_ += controller_->GetConfiguration().feedbackTimeout + 0.05;
+        if (timerFirst) {
+            EXPECT_TRUE(controller_->Run(currentTime_).jointVelocity.isZero());
+            EXPECT_FALSE(controller_->IsEnabled());
+        }
+
+        feedback_.ready = false;
+        feedback_.controlActive = false;
+        feedback_.robotMode = fer::RobotMode::userStopped;
+        feedback_.userStopAbort = true;
+        ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+        const auto stopped = controller_->Run(currentTime_);
+        ASSERT_EQ(controller_->GetState(), "idle");
+        EXPECT_TRUE(controller_->IsEnabled());
+        EXPECT_FALSE(stopped.requestDriverEnable);
+        EXPECT_TRUE(stopped.jointVelocity.isZero());
+        EXPECT_EQ(controller_->GetRobotInfo().goalResult, fer::GoalResult::none);
+        EXPECT_NE(controller_->GetRobotInfo().status.find("Safety switch released"), std::string::npos);
+        EXPECT_TRUE(controller_->GetRobotInfo().cartesianGoalFrame.isApprox(feedback_.toolFrame));
+        EXPECT_FALSE(controller_->ExecuteCommand(move, currentTime_).success);
+
+        feedback_.userStopAbort = false;
+        feedback_.robotMode = fer::RobotMode::idle;
+        feedback_.ready = true;
+        ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_ + 0.01));
+        currentTime_ += 0.01;
+        const auto hold = controller_->Run(currentTime_);
+        EXPECT_TRUE(hold.requestDriverEnable);
+        EXPECT_TRUE(hold.jointVelocity.isZero());
+    }
+}
+
+TEST_F(ControllerTest, DelayedUserStopRequiresUninterruptedConfirmation)
+{
+    for (const std::string reason : { "unconfirmed", "disable", "stop", "intervening", "late", "error" }) {
+        SCOPED_TRACE(reason);
+        controller_ = MakeController();
+        feedback_.ready = true;
+        feedback_.controlActive = false;
+        feedback_.hasError = false;
+        feedback_.userStopAbort = false;
+        feedback_.robotMode = fer::RobotMode::idle;
+        ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+        Enable();
+        currentTime_ += controller_->GetConfiguration().feedbackTimeout + 0.01;
+        EXPECT_TRUE(controller_->Run(currentTime_).jointVelocity.isZero());
+        if (reason == "disable" || reason == "stop") {
+            ASSERT_TRUE(SendCommand(reason).success);
+        } else if (reason == "intervening") {
+            controller_->SetFeedback(feedback_, currentTime_);
+        } else if (reason == "late") {
+            currentTime_ += controller_->GetConfiguration().disableTimeout;
+        }
+        feedback_.ready = false;
+        feedback_.controlActive = false;
+        feedback_.robotMode = fer::RobotMode::userStopped;
+        feedback_.hasError = reason == "error";
+        feedback_.userStopAbort = reason != "unconfirmed";
+        ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+        EXPECT_FALSE(controller_->Run(currentTime_).requestDriverEnable);
+        EXPECT_FALSE(controller_->IsEnabled());
+        feedback_.robotMode = fer::RobotMode::idle;
+        feedback_.ready = true;
+        feedback_.hasError = false;
+        feedback_.userStopAbort = false;
+        ASSERT_TRUE(controller_->SetFeedback(feedback_, currentTime_));
+        EXPECT_FALSE(controller_->Run(currentTime_).requestDriverEnable);
+        EXPECT_FALSE(controller_->IsEnabled());
+    }
+}
+
 TEST_F(ControllerTest, SwitchCyclePreservesParkedRestrictions)
 {
     Enable();
@@ -705,6 +793,96 @@ TEST_F(ControllerTest, RejectsDistortedOrReflectedFlangeRotation)
         EXPECT_FALSE(controller_->SetFeedback(feedback_, currentTime_));
         EXPECT_EQ(controller_->GetState(), "fault");
         EXPECT_EQ(controller_->GetRobotInfo().status, "Invalid flange-to-tool rotation");
+    }
+}
+
+TEST_F(ControllerTest, CartesianGoalReportsBothErrorsOnlyWhenBothAreWithinTolerance)
+{
+    Enable();
+    fer::CommandRequest move;
+    move.commandType = "move_cartesian";
+    move.moveType = "relative";
+    for (const auto& target : { Eigen::Vector2d(0.003, 0.005), Eigen::Vector2d(0.001, 0.02),
+             Eigen::Vector2d(0.001, 0.005) }) {
+        move.targetPosition.z() = target.x();
+        move.targetOrientation = rml::EulerRPY(0.0, 0.0, target.y());
+        ASSERT_TRUE(controller_->ExecuteCommand(move, currentTime_).success);
+        const auto output = controller_->Run(currentTime_);
+        const bool reached = target.x() < 0.002 && target.y() < 0.01;
+        EXPECT_EQ(controller_->GetRobotInfo().goalResult,
+            reached ? fer::GoalResult::reached : fer::GoalResult::none);
+        if (reached) {
+            EXPECT_TRUE(output.jointVelocity.isZero());
+        }
+    }
+    controller_->Run(currentTime_);
+    EXPECT_EQ(controller_->GetState(), "idle");
+    const auto& info = controller_->GetRobotInfo();
+    EXPECT_EQ(info.goalResult, fer::GoalResult::none);
+    EXPECT_NE(info.status.find("Cartesian goal reached"), std::string::npos);
+    EXPECT_NE(info.status.find("0.001 m (limit 0.002 m)"), std::string::npos);
+    EXPECT_NE(info.status.find("limit 0.01 rad"), std::string::npos);
+}
+
+TEST_F(ControllerTest, JointGoalRequiresPositionAndConfiguredSettlingSpeed)
+{
+    configuration_.lookup("jointVelocityThreshold") = 0.015;
+    controller_ = MakeController();
+    controller_->SetFeedback(feedback_, currentTime_);
+    Enable();
+    fer::CommandRequest move;
+    move.commandType = "move_joint_i_pos";
+    move.jointSetpoint = { 0.01 };
+    ASSERT_TRUE(controller_->ExecuteCommand(move, currentTime_).success);
+    controller_->Run(currentTime_);
+    EXPECT_EQ(controller_->GetRobotInfo().goalResult, fer::GoalResult::none);
+    feedback_.jointPosition[0] = 0.008;
+    feedback_.jointVelocity[6] = -0.015;
+    controller_->SetFeedback(feedback_, currentTime_);
+    controller_->Run(currentTime_);
+    EXPECT_EQ(controller_->GetRobotInfo().goalResult, fer::GoalResult::none);
+    feedback_.jointVelocity[6] = -0.012;
+    controller_->SetFeedback(feedback_, currentTime_);
+    EXPECT_TRUE(controller_->Run(currentTime_).jointVelocity.isZero());
+    EXPECT_EQ(controller_->GetRobotInfo().goalResult, fer::GoalResult::reached);
+    controller_->Run(currentTime_);
+    EXPECT_EQ(controller_->GetState(), "idle");
+    const auto& info = controller_->GetRobotInfo();
+    EXPECT_EQ(info.goalResult, fer::GoalResult::none);
+    EXPECT_NE(info.status.find("Joint goal reached"), std::string::npos);
+    EXPECT_NE(info.status.find("0.002 rad (limit 0.01 rad)"), std::string::npos);
+    EXPECT_NE(info.status.find("0.012 rad/s (limit 0.015 rad/s)"), std::string::npos);
+}
+
+TEST_F(ControllerTest, JointSettlingSpeedIsPositiveAndOptionalForExistingConfigs)
+{
+    configuration_.lookup("jointVelocityThreshold") = 0.0;
+    EXPECT_THROW(MakeController(), std::invalid_argument);
+    configuration_.getRoot().remove("jointVelocityThreshold");
+    EXPECT_DOUBLE_EQ(MakeController()->GetConfiguration().jointVelocityThreshold, 0.03);
+}
+
+TEST_F(ControllerTest, MoveTimeoutReportsResidualErrorsAndStopsImmediately)
+{
+    Enable();
+    for (const std::string type : { "move_cartesian", "move_joint_i_pos" }) {
+        fer::CommandRequest move;
+        move.commandType = type;
+        move.moveType = "relative";
+        move.targetPosition.z() = 0.02;
+        move.jointSetpoint = { 0.1 };
+        ASSERT_TRUE(controller_->ExecuteCommand(move, currentTime_).success);
+        controller_->Run(currentTime_);
+        currentTime_ += controller_->GetConfiguration().moveTimeout + 0.01;
+        controller_->SetFeedback(feedback_, currentTime_);
+        EXPECT_TRUE(controller_->Run(currentTime_).jointVelocity.isZero());
+        const auto& info = controller_->GetRobotInfo();
+        EXPECT_EQ(info.goalResult, fer::GoalResult::timedOut);
+        EXPECT_NE(info.status.find("move timed out"), std::string::npos);
+        EXPECT_NE(info.status.find("limit"), std::string::npos);
+        controller_->Run(currentTime_);
+        EXPECT_EQ(info.goalResult, fer::GoalResult::none);
+        EXPECT_EQ(controller_->GetState(), "idle");
     }
 }
 

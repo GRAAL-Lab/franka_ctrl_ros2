@@ -59,6 +59,7 @@ private:
         bool controlActive = false;
         bool ready = false;
         bool hasError = false;
+        bool userStopAbort = false;
         uint8_t robotMode = 0;
     };
 
@@ -129,11 +130,13 @@ private:
     bool watchdogExpired_ = false;
     bool invalidDynamics_ = false;
     bool stopTimedOut_ = false;
+    bool userStopAbort_ = false;
     double stopStartTime_ = 0.0;
 
     LatestValue<ControlReference> commandBuffer_; // ROS executor to robot thread.
     LatestValue<FeedbackSnapshot> feedbackBuffer_; // Robot thread to ROS executor.
     bool userStopped_ = false; // Last published mode, tracked only on the ROS executor.
+    uint64_t lastActiveStampNs_ = 0; // ROS executor only.
     std::mutex errorMutex_;
     std::string errorMessage_;
     std::thread controlThread_;

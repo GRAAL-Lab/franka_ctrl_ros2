@@ -73,7 +73,16 @@ void KinematicController::HandleStateData(const fer_msgs::msg::StateData& messag
         feedback.hasError = message.has_error;
         feedback.error = message.error;
         feedback.robotMode = static_cast<RobotMode>(message.robot_mode);
-        if (!controller_->SetFeedback(feedback, now().seconds()) || !feedback.connected) {
+        const auto received = now();
+        const rclcpp::Time stamp(message.header.stamp);
+        const double age = (received - stamp).seconds();
+        feedback.userStopAbort = feedback.UserStopped() && lastActiveStampNs_ != 0
+            && message.user_stop_last_active_ns == lastActiveStampNs_
+            && stamp.nanoseconds() > static_cast<int64_t>(lastActiveStampNs_)
+            && age >= 0.0 && age <= controller_->GetConfiguration().feedbackTimeout;
+        lastActiveStampNs_ = feedback.connected && feedback.ready && feedback.controlActive && !feedback.hasError
+            ? stamp.nanoseconds() : 0;
+        if (!controller_->SetFeedback(feedback, received.seconds()) || !feedback.connected) {
             return;
         }
 
@@ -210,6 +219,12 @@ void KinematicController::Run()
 {
     try {
         ControlOutput output = controller_->Run(now().seconds());
+        const auto& info = controller_->GetRobotInfo();
+        if (info.goalResult == GoalResult::reached) {
+            RCLCPP_INFO(get_logger(), "[KCL] %s", info.status.c_str());
+        } else if (info.goalResult == GoalResult::timedOut) {
+            RCLCPP_WARN(get_logger(), "[KCL] %s", info.status.c_str());
+        }
         CheckDriverResponses();
         if (output.requestDriverEnable && controller_->GetState() == ID::states::enabling) {
             if (driverClient_->service_is_ready()) {

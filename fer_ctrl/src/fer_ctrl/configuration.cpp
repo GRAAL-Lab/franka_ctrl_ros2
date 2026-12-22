@@ -82,6 +82,10 @@ void KCLConfiguration::ConfigureFromFile(libconfig::Config& configuration)
     linearErrorThreshold = ReadPositive(root, "linearErrorThreshold");
     angularErrorThreshold = ReadPositive(root, "angularErrorThreshold");
     jointErrorThreshold = ReadPositive(root, "jointErrorThreshold");
+    // Older configurations used a fixed settling speed of 0.03 rad/s.
+    if (root.exists("jointVelocityThreshold")) {
+        jointVelocityThreshold = ReadPositive(root, "jointVelocityThreshold");
+    }
     feedbackTimeout = ReadPositive(root, "feedbackTimeout");
     velocityCommandTimeout = ReadPositive(root, "velocityCommandTimeout");
     moveTimeout = ReadPositive(root, "moveTimeout");

@@ -186,6 +186,8 @@ class SimulationTest(unittest.TestCase):
         self.until(lambda: max(abs(value) for value in self.state.commanded_torques) > 0.001)
         self.until(lambda: self.control.ctrl_state == 'idle')
         self.assertAlmostEqual(self.state.joint_state.position[0], initial + 0.08, delta=0.012)
+        self.assertIn('Joint goal reached', self.control.status)
+        self.assertIn('limit 0.03 rad/s', self.control.status)
 
         initial_z = self.state.tool_pose.position.z
         self.assertTrue(self.command('move_cartesian', move_type='relative', frame_type=1,
@@ -193,6 +195,9 @@ class SimulationTest(unittest.TestCase):
         self.until(lambda: self.control.ctrl_state == 'move_cartesian')
         self.until(lambda: self.control.ctrl_state == 'idle')
         self.assertAlmostEqual(self.state.tool_pose.position.z, initial_z + 0.01, delta=0.0025)
+        self.assertIn('Cartesian goal reached', self.control.status)
+        self.assertIn('limit 0.002 m', self.control.status)
+        self.assertIn('limit 0.01 rad', self.control.status)
 
         self.assertTrue(self.command('move_joint_i_vel', joint_index=0, joint_setpoint=[0.1]).success)
         self.until(lambda: self.control.ctrl_state == 'move_joints_vel')
@@ -471,7 +476,12 @@ class SimulationTest(unittest.TestCase):
 
         self.node.create_service(DriverCommand, 'driver/command', driver)
         publisher = self.node.create_publisher(StateData, 'state/state_data', qos_profile_sensor_data)
-        self.node.create_timer(0.01, lambda: publisher.publish(state))
+
+        def publish_state():
+            state.header.stamp = self.node.get_clock().now().to_msg()
+            publisher.publish(state)
+
+        timer = self.node.create_timer(0.01, publish_state)
         self.start(['ros2', 'run', 'fer_ctrl', 'kinematic_control_node', '--ros-args',
                     '-r', f'__ns:={self.namespace}'])
         self.start(['ros2', 'run', 'fer_ctrl', 'dynamic_control_node', '--ros-args',
@@ -488,10 +498,11 @@ class SimulationTest(unittest.TestCase):
         self.assertFalse(self.command('park').success)
         self.assertEqual(requests, [])
 
-        for cycle in range(2):
+        for cycle in range(3):
             # Permit torque control. The first dynamic reference must be a measured hold.
             state.ready = True
             state.robot_mode = 1
+            state.user_stop_last_active_ns = 0
             self.until(lambda: len(requests) > cycle and self.control.ctrl_state == 'enabling'
                        and self.dynamic.control_enabled)
             self.assertEqual(list(self.dynamic.joint_positions), list(state.joint_state.position))
@@ -501,17 +512,37 @@ class SimulationTest(unittest.TestCase):
             state.robot_mode = 2
             self.until(lambda: self.control.ctrl_state == 'idle' and self.dynamic.ctrl_state == 'idle')
             self.assertEqual(list(self.control.joint_velocities), [0.0] * 7)
-            self.assertTrue(self.command('move_joint_i_vel', joint_index=0, joint_setpoint=[0.1]).success)
-            self.until(lambda: self.dynamic.joint_velocities[0] > 0)
+            if cycle == 0:
+                self.assertTrue(self.command('move_joint_i_vel', joint_index=0, joint_setpoint=[0.1]).success)
+                self.until(lambda: self.dynamic.joint_velocities[0] > 0)
+            else:
+                self.assertTrue(self.command('move_cartesian', move_type='relative', frame_type=1,
+                                             target_position=[0.0, 0.0, 0.04]).success)
+                self.until(lambda: self.control.ctrl_state == 'move_cartesian')
+                # The driver is waiting for libfranka's Move response. No feedback is published.
+                timer.cancel()
+                last_active = state.header.stamp
+                self.until(lambda: not self.dynamic.control_enabled and self.control.ctrl_state == 'disabling')
+                state.user_stop_last_active_ns = last_active.sec * 10**9 + last_active.nanosec
+                if cycle == 2:
+                    # A stop report from another session must never restore software enable.
+                    state.user_stop_last_active_ns -= 1
+                timer.reset()
 
             # Release during motion. The interrupted goal must never resume.
             state.control_active = False
             state.ready = False
             state.robot_mode = 5
             state.joint_state.position[0] += 0.02
+            if cycle == 2:
+                self.until(lambda: self.control.ctrl_state == 'disabled')
+                self.assertFalse(self.control.control_enabled)
+                self.assertFalse(self.dynamic.control_enabled)
+                break
             self.until(lambda: self.control.ctrl_state == 'idle' and not self.dynamic.control_enabled
                        and self.dynamic.joint_positions[0] == state.joint_state.position[0])
             self.assertTrue(self.control.control_enabled)
+            self.assertIn('Safety switch released', self.control.status)
             self.assertEqual(list(self.control.joint_velocities), [0.0] * 7)
             self.assertFalse(self.command('park').success)
             self.assertEqual(requests, [('enable', 1)] * (cycle + 1))

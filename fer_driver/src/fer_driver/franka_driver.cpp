@@ -201,6 +201,7 @@ void FrankaDriver::RunRobotThread()
 
 void FrankaDriver::RunControlLoop()
 {
+    userStopAbort_ = false;
     stopping_ = false;
     watchdogExpired_ = false;
     invalidDynamics_ = false;
@@ -214,6 +215,7 @@ void FrankaDriver::RunControlLoop()
     } catch (const franka::ControlException& exception) {
         if (IsUserStopAbort(exception.what())) {
             // The next readOnce reports the physical mode and any real robot errors.
+            userStopAbort_ = true;
             ready_.store(false);
         } else {
             SetError(exception.what());
@@ -311,6 +313,11 @@ FrankaDriver::FeedbackSnapshot FrankaDriver::CaptureFeedback(
     snapshot.connected = true;
     snapshot.controlActive = controlActive && state.robot_mode != franka::RobotMode::kUserStopped;
     snapshot.hasError = static_cast<bool>(state.current_errors) || hasError_.load();
+    // Keep the cause across readOnce samples that can replace each other in
+    // the realtime buffer. Any other mode or error ends the association.
+    userStopAbort_ = userStopAbort_ && !snapshot.hasError && !controlActive
+        && state.robot_mode == franka::RobotMode::kUserStopped;
+    snapshot.userStopAbort = userStopAbort_;
     snapshot.ready = !snapshot.hasError
         && (state.robot_mode == franka::RobotMode::kIdle || state.robot_mode == franka::RobotMode::kMove);
     snapshot.robotMode = static_cast<uint8_t>(state.robot_mode);
@@ -343,6 +350,12 @@ void FrankaDriver::PublishFeedback()
     message.control_active = snapshot.controlActive;
     message.has_error = snapshot.hasError;
     message.robot_mode = snapshot.robotMode;
+    if (userStopped && snapshot.userStopAbort && !snapshot.hasError) {
+        message.user_stop_last_active_ns = lastActiveStampNs_;
+    } else {
+        lastActiveStampNs_ = snapshot.controlActive && snapshot.ready && !snapshot.hasError
+            ? rclcpp::Time(message.header.stamp).nanoseconds() : 0;
+    }
     message.control_command_success_rate = snapshot.successRate;
     {
         std::lock_guard<std::mutex> lock(errorMutex_);

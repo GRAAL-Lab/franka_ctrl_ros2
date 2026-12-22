@@ -1,3 +1,4 @@
+# Goal tolerances and moveTimeout are in kcl_fer.conf (launch argument kcl_config).
 /**:
   ros__parameters:
     base_frame: panda_link0

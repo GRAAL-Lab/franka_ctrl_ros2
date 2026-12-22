@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 namespace fer {
 
@@ -218,23 +219,34 @@ bool TaskPriorityController::SetFeedback(const RobotFeedback& feedback, double r
 
 void TaskPriorityController::HandleMotionPermission(const RobotFeedback& feedback, double receiveTime)
 {
-    // Observe edges even between timer ticks. Never override a pending shutdown or fault.
+    // libfranka can block waiting for the Move response before readOnce resumes.
+    // A watchdog stop is attributable to the switch only on the first new sample,
+    // with an explicit abort tied to our last active sample and no intervening command.
     const auto next = controllerFsm_.GetNextStateName();
-    if (next == ID::states::disabled || next == ID::states::disabling || next == ID::states::fault) {
+    const bool awaitingCause = std::exchange(awaitingStopCause_, false);
+    const auto& previous = robotInfo_->feedback;
+    const double gap = receiveTime - robotInfo_->lastFeedbackTime;
+    const bool confirmedRelease = feedback.UserStopped() && feedback.userStopAbort
+        && previous.connected && previous.ready && previous.controlActive && !previous.hasError
+        && gap >= 0.0 && gap <= configuration_->feedbackTimeout + configuration_->disableTimeout;
+    if (next == ID::states::disabled || next == ID::states::fault
+        || (next == ID::states::disabling && !(awaitingCause && confirmedRelease))) {
         return;
     }
-    const bool wasStopped = robotInfo_->feedback.UserStopped();
+    const bool wasStopped = previous.UserStopped();
     if (!wasStopped && feedback.robotMode != RobotMode::userStopped) {
         return;
     }
     if (feedback.hasError) {
         SetFault(feedback.error.empty() ? "Driver reported an error during user stop" : feedback.error);
-    } else if (!feedback.connected || !HasFreshFeedback(receiveTime)) {
-        ChangeState(ID::states::disabling, "Feedback interrupted during user stop");
+    } else if (!feedback.connected || (!HasFreshFeedback(receiveTime) && !confirmedRelease)) {
+        ChangeState(ID::states::disabling, "Feedback interrupted during user stop (gap "
+            + std::to_string(gap) + " s, limit " + std::to_string(configuration_->feedbackTimeout) + " s)");
     } else if (feedback.UserStopped()) {
         // Discard both active and queued goals. Re-pressing the switch starts a measured hold.
         const bool parked = GetState() == ID::states::parked || next == ID::states::parked
-            || (GetState() == ID::states::enabling && controllerFsm_.GetPreviousStateName() == ID::states::parked);
+            || ((GetState() == ID::states::enabling || awaitingCause)
+                && controllerFsm_.GetPreviousStateName() == ID::states::parked);
         const auto& stoppedState = parked ? ID::states::parked : ID::states::idle;
         if (!wasStopped || next != stoppedState) {
             robotInfo_->jointsGoal = feedback.jointPosition;
@@ -246,7 +258,9 @@ void TaskPriorityController::HandleMotionPermission(const RobotFeedback& feedbac
         robotInfo_->status = "Starting torque control at the measured position";
         controllerFsm_.SetNextState(ID::states::enabling);
     } else {
-        ChangeState(ID::states::disabling, "Unexpected robot mode during user stop");
+        ChangeState(ID::states::disabling, "Unexpected robot mode during user stop (mode "
+            + std::to_string(static_cast<int>(feedback.robotMode)) + ", ready "
+            + std::to_string(feedback.ready) + ", active " + std::to_string(feedback.controlActive) + ")");
     }
 }
 
@@ -298,6 +312,9 @@ CommandResult TaskPriorityController::ExecuteCommand(const CommandRequest& reque
         }
         controllerFsm_.SetInitState(GetState());
     }
+    if (isInterruptCommand) {
+        awaitingStopCause_ = false;
+    }
     auto command = commandsMap_.at(commandName);
     command->SetRequest(request);
     fsm::retval result = controllerFsm_.ExecuteCommand(commandName);
@@ -337,6 +354,7 @@ void TaskPriorityController::ApplyJointLimits(ControlOutput& output)
 ControlOutput TaskPriorityController::Run(double currentTime)
 {
     ControlOutput output;
+    robotInfo_->goalResult = GoalResult::none;
     robotInfo_->currentTime = currentTime;
     // TPIK uses milliseconds for action transitions. The FSM uses seconds.
     actionManager_->Time(static_cast<long>(currentTime * 1000.0));
@@ -352,7 +370,11 @@ ControlOutput TaskPriorityController::Run(double currentTime)
     }
     if (!HasFreshFeedback(currentTime)) {
         if (IsEnabled()) {
-            ChangeState(ID::states::disabling, "Feedback timeout; waiting for driver control to stop");
+            const double age = currentTime - robotInfo_->lastFeedbackTime;
+            awaitingStopCause_ = robotInfo_->receivingFeedback && robotInfo_->feedback.controlActive
+                && age > configuration_->feedbackTimeout;
+            ChangeState(ID::states::disabling, "Feedback timeout (age " + std::to_string(age)
+                + " s, limit " + std::to_string(configuration_->feedbackTimeout) + " s). Waiting for driver stop.");
         }
         return output;
     }
@@ -387,7 +409,8 @@ ControlOutput TaskPriorityController::Run(double currentTime)
     controllerFsm_.ExecuteState();
     UpdateTasks();
     const std::string state = GetState();
-    if (IsEnabled() && state != ID::states::idle && state != ID::states::parked
+    if (robotInfo_->goalResult == GoalResult::none && IsEnabled()
+        && state != ID::states::idle && state != ID::states::parked
         && state != ID::states::enabling) {
         output.jointVelocity = solver_->ComputeVelocities();
         if (!output.jointVelocity.allFinite()) {
@@ -418,6 +441,7 @@ void TaskPriorityController::ChangeState(const std::string& stateName, const std
 
 void TaskPriorityController::SetFault(const std::string& message)
 {
+    awaitingStopCause_ = false;
     ChangeState(ID::states::fault, message);
 }
 

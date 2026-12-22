@@ -1,5 +1,7 @@
 #include "fer_ctrl/states/state_move_cartesian.hpp"
 
+#include <sstream>
+
 namespace fer {
 namespace states {
 
@@ -48,14 +50,19 @@ fsm::retval MoveCartesian::Execute()
     distanceTask->SetTargetDistance(error.LinearVector(), rml::FrameID::WorldFrame);
     orientationTask->SetTargetFrame(robotInfo->cartesianGoalFrame, rml::FrameID::WorldFrame);
 
-    if (robotInfo->linearError < configuration->linearErrorThreshold
-        && robotInfo->angularError < configuration->angularErrorThreshold) {
-        return ChangeState(ID::states::idle, "Cartesian goal reached");
+    const bool reached = robotInfo->linearError < configuration->linearErrorThreshold
+        && robotInfo->angularError < configuration->angularErrorThreshold;
+    if (!reached && robotInfo->currentTime - robotInfo->stateEntryTime <= configuration->moveTimeout) {
+        return fsm::ok;
     }
-    if (robotInfo->currentTime - robotInfo->stateEntryTime > configuration->moveTimeout) {
-        return ChangeState(ID::states::idle, "Cartesian move timed out");
-    }
-    return fsm::ok;
+
+    robotInfo->goalResult = reached ? GoalResult::reached : GoalResult::timedOut;
+    std::ostringstream result;
+    result << (reached ? "Cartesian goal reached" : "Cartesian move timed out")
+           << ". Position error " << robotInfo->linearError << " m (limit "
+           << configuration->linearErrorThreshold << " m), rotation error " << robotInfo->angularError
+           << " rad (limit " << configuration->angularErrorThreshold << " rad).";
+    return ChangeState(ID::states::idle, result.str());
 }
 
 }

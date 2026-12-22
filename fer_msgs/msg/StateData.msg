@@ -17,3 +17,6 @@ bool has_error
 uint8 robot_mode
 float64 control_command_success_rate
 string error
+# Stamp of the last active StateData (nanoseconds) if libfranka ended that
+# torque session with a user stop. Zero for all other stops and in simulation.
+uint64 user_stop_last_active_ns

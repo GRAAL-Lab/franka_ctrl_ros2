@@ -99,6 +99,8 @@ private:
     std::shared_ptr<tpik::Solver> solver_;
 
     fsm::FSM controllerFsm_;
+    // Only the first sample after an active-session timeout can establish its stop cause.
+    bool awaitingStopCause_ = false;
     TasksMap tasksMap_;
     std::unordered_map<std::string, std::shared_ptr<states::GenericState>> statesMap_;
     std::unordered_map<std::string, std::shared_ptr<commands::GenericCommand>> commandsMap_;
