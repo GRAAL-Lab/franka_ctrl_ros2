@@ -1,10 +1,25 @@
 # Franka Emika Robot control (FER)
 
-ROS2 Jazzy / C++17 control stack for the seven-joint Franka Emika Panda, with a
+ROS 2 Jazzy / C++17 control stack for the seven-joint Franka Emika Panda, with a
 task-priority kinematic controller, a joint dynamic controller, a direct libfranka
 driver, and a simulator.
 
-## Controller configuration
+[Build](#dependencies-and-build) · [Run the simulator](#run-the-simulator) ·
+[Hardware](#hardware) · [Commands](#commands-and-monitoring) · [Architecture](docs/architecture.md)
+
+## Control chain
+
+A client sends a goal through the [ControlCommand service](fer_msgs/srv/ControlCommand.srv).
+The controllers use joint and tool feedback from the selected backend on each cycle.
+
+| Stage | What it does | Output |
+| --- | --- | --- |
+| 1. Kinematic controller | The state machine selects an action. Task-priority inverse kinematics (TPIK) resolves its tasks in priority order. | Seven joint velocities on `/fer/ctrl/ctrl_data` |
+| 2. Reference generator | `dynamic_control_node` shapes the velocity request at 500 Hz using the configured limits. | Joint positions, velocities and accelerations on `/fer/ctrl/dynamic_control` |
+| 3. Driver or simulator | `DynamicController::ComputeTorques()` evaluates the control law using the references and measured joint state. | Seven torque commands, passed to libfranka as `franka::Torques` on hardware |
+
+The hardware driver computes torques at 1 kHz using the current mass matrix and
+Coriolis vector. Both backends publish feedback on `/fer/state/state_data`.
 
 The two controller configurations are:
 
@@ -13,56 +28,6 @@ The two controller configurations are:
 - [dcl_fer.conf](fer_ctrl/conf/dcl_fer.conf): computed-torque or joint-impedance
   control, joint gains, reference velocity/acceleration/jerk limits, torque limits,
   and torque-rate limits.
-
-The control chain is:
-
-```text
-ControlCommand -> KinematicController / FSM / TPIK
-               -> joint velocity reference
-               -> DynamicControlNode / reference generator
-               -> joint position, velocity and acceleration references
-               -> DynamicController::ComputeTorques() in the driver
-               -> franka::Torques
-```
-
-`dynamic_control_node` runs the ROS reference generator at 500 Hz.
-The hardware driver evaluates the dynamic control law at libfranka's 1 kHz rate
-using the current measured joints, mass matrix, and Coriolis vector.
-The simulator uses the same dynamic-controller library.
-
-## Packages and source layout
-
-| Package | Responsibility |
-| --- | --- |
-| `fer_msgs` | ROS2 commands, feedback, dynamic references, task status and TPIK action messages |
-| `fer_model` | `FrankaArmModel`, the RML arm model shared by the controller, simulator and visualizer |
-| `fer_ctrl` | Kinematic controller, command/state classes, configuration loaders and dynamic controller |
-| `fer_driver` | libfranka arm torque driver and independent gripper node |
-| `fer_sim` | Joint-dynamics simulator, RViz geometry, joint TFs and interactive tool control |
-| `fer_tcp_bridge` | Binary TCP commands/feedback and TCP-owned UDP reference streaming |
-| `fer_bringup` | Complete hardware/simulation launch and RViz configuration |
-
-Headers and implementations are separated into `include/<package>/` and
-`src/<package>/`. Commands and states follow a `GenericCommand` and
-`GenericState` organization. `InitializeROSInterfaces` creates node interfaces,
-`Handle...` methods process messages or services, `Run` advances one cycle,
-and `Publish...` methods publish results. The core creates tasks in `CreateTasks`
-and wires state dependencies and permissions in `ConfigureStateMachine`.
-Executable source files contain the ROS initialization and spin loop.
-[.clang-format](.clang-format) records the common C++ style.
-
-Headers document function behavior, units, frames, timing and failure results
-using Doxygen comments. Generate the API reference from this repository root:
-
-```bash
-doxygen Doxyfile
-# Open docs/api/html/index.html
-```
-
-See [the editing guide](docs/development.md) for the main extension points.
-
-See [the architecture](docs/architecture.md) for the state machine, controller
-equations, ROS interfaces, and realtime boundary.
 
 ## Dependencies and build
 
@@ -121,15 +86,74 @@ workspace in each terminal. Tests are disabled by default. If an existing build
 directory has testing enabled, add `-DBUILD_TESTING=OFF` to the CMake arguments
 once to update its cached setting.
 
-## Run
+## Run the simulator
 
-Simulation starts both controllers and the simulated driver, initially disabled:
+In the first terminal, launch the simulator and both controllers. Add
+`rviz:=true` to this command for the [interactive arm view](#rviz-tool-control).
 
 ```bash
 ros2 launch fer_bringup fer.launch.py
-# Add the arm marker view:
-ros2 launch fer_bringup fer.launch.py rviz:=true
 ```
+
+### Enable and check control
+
+In a second terminal, source `install/setup.bash` from the directory where you
+ran `colcon build`. The examples assume the default namespace `fer`. If ROS 2
+cannot determine a topic type at startup, wait a few seconds for discovery
+and retry the command.
+
+The controller starts in `disabled`. To start torque control without sending a
+motion goal, set the `command_type` field of a `ControlCommand` request to
+`enable`. First check that the backend reports `ready` as true.
+
+```bash
+ros2 topic echo /fer/state/state_data --once --field ready
+```
+
+```bash
+ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand "{command_type: enable}"
+```
+
+`success=True` means the controller accepted the request. If rejected, check
+the response's `res` field. During startup the controller goes from `disabled`
+through `enabling` to `idle`. Before sending a [motion command](#commands-and-monitoring),
+check for `idle` and `control_active` true. Repeat these snapshots if still enabling.
+
+```bash
+ros2 topic echo /fer/ctrl/ctrl_data --once --field ctrl_state
+ros2 topic echo /fer/state/state_data --once --field control_active
+```
+
+When finished, end torque control and repeat the checks above. Wait for
+`disabled` and `control_active` false before shutting down the launch process.
+
+```bash
+ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand "{command_type: disable}"
+```
+
+## Hardware
+
+Physical robot operation has not been validated here. Check the configured
+park and unpark postures and obstacle planes against the workspace and tool.
+Launch with the robot's IP address. Add `with_gripper:=false` for an arm
+without the Franka hand.
+
+```bash
+ros2 launch fer_bringup fer.launch.py isSim:=false robot_ip:=130.251.6.11
+```
+
+Activate FCI and unlock the brakes in Franka Desk before following the
+[enable and disable sequence](#enable-and-check-control). These commands
+do not operate power or brakes. On disable, the controller inhibits new motion
+and the reference decelerates. The controller stays in `disabling` until fresh
+feedback confirms torque control has stopped. If confirmation takes longer
+than `disableTimeout` (default 5 seconds), the controller enters `fault`.
+
+After control stops, `recover` requests `automaticErrorRecovery()`.
+Connection failures require restarting the driver. Recovery and reconnection
+never resume an old motion.
+
+## Launch configuration
 
 Select controller configurations explicitly:
 
@@ -141,19 +165,6 @@ ros2 launch fer_bringup fer.launch.py \
 
 The same `dcl_config` is passed to the dynamic node and selected backend.
 Configuration files are loaded at startup; restart the stack after changing them.
-
-**Hardware**:
-
-Activate FCI and unlock the brakes in Franka Desk before enabling.
-`enable` starts torque control; `disable` decelerates the joint reference and
-ends the session. These commands do not operate power or brakes.
-After `disable`, the controller inhibits motion immediately and enters
-`disabling`. Fresh driver feedback confirming `control_active = false` completes
-the transition to `disabled`. If confirmation does not arrive within
-`disableTimeout` (default 5 seconds in `fer_ctrl/conf/kcl_fer.conf`), it enters `fault`.
-`recover` requests `automaticErrorRecovery()` after control has stopped.
-Connection failures require restarting the driver. Recovery and reconnection
-never resume an old motion.
 
 ROS parameters for frames and driver/simulator settings remain in
 `fer_ctrl/conf/controller.yaml`, `fer_driver/conf/driver.yaml`, and
@@ -175,10 +186,6 @@ The simulation speed is controlled by `simTimeScale` (default `1.0`):
 ```bash
 # Simulation at twice the target real-time speed:
 ros2 launch fer_bringup fer.launch.py isSim:=true simTimeScale:=2.0
-# Hardware:
-ros2 launch fer_bringup fer.launch.py isSim:=false robot_ip:=130.251.6.11
-# Hardware without the Franka hand:
-ros2 launch fer_bringup fer.launch.py isSim:=false robot_ip:=130.251.6.11 with_gripper:=false
 ```
 
 `use_sim_time` and `get_clock()` are ROS 2-provided mechanisms; the application
@@ -205,17 +212,19 @@ depends on the machine keeping up. The scale must be finite and positive.
 
 ## Commands and monitoring
 
-Use `/fer/srv/control_command` with `fer_msgs/srv/ControlCommand`.
-Joint indices are 0..6; joint angles and RPY are radians, distances and gripper
-width are metres, and grasp force is newtons. Responses acknowledge acceptance;
-observe state and control topics for completion.
+[Enable control](#enable-and-check-control) first. Try one example at a time
+in simulation. Wait for `idle` between moves, or `parked` before `unpark`.
+Joint indices run from 0 to 6. Angles and RPY use radians, distances and
+gripper width use metres, and grasp force uses newtons.
 
 ```bash
-ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand "{command_type: enable}"
-
+# Rotate the first joint by 0.1 rad.
 ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand \
   "{command_type: move_joint_i_pos, joint_index: 0, joint_setpoint: [0.1], move_type: relative}"
+```
 
+```bash
+# Move the tool 2 cm along the positive base Z axis.
 ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand \
   "{command_type: move_cartesian, move_type: relative, frame_type: 1, target_position: [0.0, 0.0, 0.02]}"
 
@@ -225,16 +234,6 @@ ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand "{command
 
 ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand \
   "{command_type: gripper_move, gripper_setpoint: 0.04, gripper_speed: 0.05}"
-
-ros2 service call /fer/srv/control_command fer_msgs/srv/ControlCommand "{command_type: disable}"
-
-# Configured action, ordered priority levels and task names:
-ros2 topic echo /fer/ctrl/tpik_action
-# Per-task activation functions and reference rates:
-ros2 topic echo /fer/tasks/JointsLimit
-# Dynamic references and actual commanded torques:
-ros2 topic echo /fer/ctrl/dynamic_control
-ros2 topic echo /fer/state/state_data
 ```
 
 Other commands: `move_joints_pos`, `move_joints_vel`, `move_joint_i_vel`,
@@ -250,6 +249,20 @@ requests postmultiply the tool transform.
 Park/unpark move to configured joint postures. Check these postures and the
 configured obstacle planes against the installed workspace and tool.
 The software `stop` command is separate from the physical emergency-stop system.
+
+### Monitor control
+
+Each command streams until you press Ctrl+C.
+
+```bash
+# Configured action, ordered priority levels and task names:
+ros2 topic echo /fer/ctrl/tpik_action
+# Per-task activation functions and reference rates:
+ros2 topic echo /fer/tasks/JointsLimit
+# Dynamic references and actual commanded torques:
+ros2 topic echo /fer/ctrl/dynamic_control
+ros2 topic echo /fer/state/state_data
+```
 
 ## Optional TCP bridge
 
@@ -389,6 +402,40 @@ During Cartesian motion, the kinematic
 controller publishes the configured `goal_frame` (default `goal`) alongside the
 measured tool frame. RViz topics are relative to the selected ROS namespace.
 
+## Packages and source layout
+
+| Package | Responsibility |
+| --- | --- |
+| `fer_msgs` | ROS 2 commands, feedback, dynamic references, task status and TPIK action messages |
+| `fer_model` | `FrankaArmModel`, the RML arm model shared by the controller, simulator and visualizer |
+| `fer_ctrl` | Kinematic controller, command/state classes, configuration loaders and dynamic controller |
+| `fer_driver` | libfranka arm torque driver and independent gripper node |
+| `fer_sim` | Joint-dynamics simulator, RViz geometry, joint TFs and interactive tool control |
+| `fer_tcp_bridge` | Binary TCP commands/feedback and TCP-owned UDP reference streaming |
+| `fer_bringup` | Complete hardware/simulation launch and RViz configuration |
+
+Headers and implementations are separated into `include/<package>/` and
+`src/<package>/`. Commands and states follow a `GenericCommand` and
+`GenericState` organization. `InitializeROSInterfaces` creates node interfaces,
+`Handle...` methods process messages or services, `Run` advances one cycle,
+and `Publish...` methods publish results. The core creates tasks in `CreateTasks`
+and wires state dependencies and permissions in `ConfigureStateMachine`.
+Executable source files contain the ROS initialization and spin loop.
+[.clang-format](.clang-format) records the common C++ style.
+
+Headers document function behavior, units, frames, timing and failure results
+using Doxygen comments. Generate the API reference from this repository root:
+
+```bash
+doxygen Doxyfile
+# Open docs/api/html/index.html
+```
+
+See [the editing guide](docs/development.md) for the main extension points.
+
+See [the architecture](docs/architecture.md) for the state machine, controller
+equations, ROS interfaces, and realtime boundary.
+
 ## Validation and limits
 
 To build and run the tests, install `ament_cmake_gtest` and enable testing
@@ -405,7 +452,7 @@ ROS_DOMAIN_ID=172 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST python3 tests/test_udp
 
 Tests exercise task gains, enable flags, conflicting priorities, plane avoidance,
 kinematics, state transitions, dynamic control laws, torque/rate limits, reference
-shaping, ROS2 launch, TCP/UDP commands, UDP ownership/watchdogs/replay rejection,
+shaping, ROS 2 launch, TCP/UDP commands, UDP ownership/watchdogs/replay rejection,
 and loss of either controller. The UDP socket tests use a fake controller and
 exercise network polling with a paused ROS clock.
 
